@@ -1213,6 +1213,7 @@ cmd_update() {
 
 # -----------------------------------------------------------------------------
 act_begin "$P_ADMIN $*"
+trap shared_hints_flush EXIT      # "PATH is shared with [a,b]" hints: the last lines
 case "${1:-}" in
   install)   cmd_install ;;   # internal: what install.sh runs (source folder only)
   uninstall) cmd_uninstall ;;

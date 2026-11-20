@@ -322,14 +322,16 @@ conf_data_paths() {
 }
 
 # conf_shared_hints FILE NAME  ->  several tools may use the same files (e.g.
-# vscode and copilot both rw = ~/.copilot). That is allowed; this only prints
-# a hint for each rw, rw-file, ro or fixed project of [NAME] that is, contains
-# or sits inside a path another tool lists, so you know it is shared.
+# vscode and copilot both rw = ~/.copilot). That is allowed; this only notes
+# each rw, rw-file, ro or fixed project of [NAME] that is, contains or sits
+# inside a path another tool lists. The notes are collected in SHARED_HINTS
+# (path -> tools) and printed once, as the last lines: shared_hints_flush.
 # Silent when CONF_HINTS=0 (the launcher: it would say it at every start).
 # Symlinks are resolved first. Uses the T_* variables conf_load just filled.
+declare -gA SHARED_HINTS=()
 conf_shared_hints() {
   [[ ${CONF_HINTS:-1} != 0 ]] || return 0
-  local file=$1 want=$2 w rw owner path rp
+  local file=$1 want=$2 w rw owner path rp key t
   local -a mine=("${T_RW[@]}" "${T_RWFILE[@]}" "${T_RO[@]}")
   if [[ -n $T_PROJECT && $T_PROJECT != cwd ]]; then mine+=("$T_PROJECT"); fi
   while IFS=$'\t' read -r owner path; do
@@ -338,11 +340,26 @@ conf_shared_hints() {
     for w in "${mine[@]}"; do
       rw=$(readlink -m -- "$w")
       if [[ $rw == "$rp" || $rw == "$rp"/* || $rp == "$rw"/* ]]; then
-        echo "hint: [$want] '$(tildify "$w")' is shared with [$owner] ($(tildify "$path")): both tools see it" >&2
+        key=$rw; (( ${#rp} <= ${#rw} )) || key=$rp     # the part both see: the inner path
+        for t in "$want" "$owner"; do
+          [[ " ${SHARED_HINTS[$key]:-} " == *" $t "* ]] || SHARED_HINTS[$key]+=" $t"
+        done
       fi
     done
   done < <(conf_data_paths "$file")
   return 0
+}
+
+# shared_hints_flush  ->  "hint: PATH is shared with [a,b,...]" per shared
+# path (sorted), on stderr, then forget them
+shared_hints_flush() {
+  local p t
+  local -a tools
+  for p in "${!SHARED_HINTS[@]}"; do
+    read -ra tools <<<"${SHARED_HINTS[$p]}"
+    printf 'hint: %s is shared with [%s]\n' "$(_show "$p")" "$(IFS=,; echo "${tools[*]}")"
+  done | sort >&2
+  SHARED_HINTS=()
 }
 
 # is_wrapper FILE  ->  true if FILE is a wrapper script written by ai-sandbox-admin
