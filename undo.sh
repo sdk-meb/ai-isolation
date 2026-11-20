@@ -35,20 +35,27 @@
 # happened is recognised ("not done"). An undo that stopped half-way just
 # continues where it stopped when run again.
 #
-# Self-contained on purpose (no lib.sh): it must still work after an
-# uninstall removed everything else.
+# It must still work after an uninstall removed everything else: so it reads
+# lib.sh + paths.conf (names and folders) from its OWN folder first, where
+# copies are kept next to the log, and only then from the installed lib.
 # =============================================================================
 set -euo pipefail
 
-die()  { echo "ai-sandbox-undo: $*" >&2; exit 1; }
-warn() { echo "ai-sandbox-undo: warning: $*" >&2; }
-# deprecated OLD NEW -> warn once; the old form still works until it is removed
-deprecated() { echo "ai-sandbox-undo: '$1' is deprecated and will be removed in a future version; use: $2" >&2; }
+HERE="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+LIB_DIR=""      # written by install: the installed lib folder
+if [[ -f $HERE/lib.sh ]]; then source "$HERE/lib.sh"          # state folder / source folder
+elif [[ -n $LIB_DIR && -f $LIB_DIR/lib.sh ]]; then source "$LIB_DIR/lib.sh"
+else echo "undo: lib.sh not found next to $0 or in '$LIB_DIR'" >&2; exit 1; fi
 
-if (( EUID == 0 )); then STATE=/var/lib/ai-sandbox
-else STATE=${XDG_STATE_HOME:-$HOME/.local/state}/ai-sandbox; fi
+die()  { echo "$P_UNDO: $*" >&2; exit 1; }
+warn() { echo "$P_UNDO: warning: $*" >&2; }
+# deprecated OLD NEW -> warn once; the old form still works until it is removed
+deprecated() { echo "$P_UNDO: '$1' is deprecated and will be removed in a future version; use: $2" >&2; }
+
+if (( EUID == 0 )); then STATE=$P_SYSTEM_STATE
+else STATE=$P_USER_STATE; fi
 STATE=${AI_SANDBOX_STATE:-$STATE}
-LOG=$STATE/actions.log
+LOG=$STATE/$P_LOG_FILE
 
 DRY=0 FORCE=0 YES=0
 while [[ ${1:-} == -* ]]; do
@@ -120,7 +127,7 @@ pick_run() {            # pick_run RUN|last -> run id
     r=$(open_runs | head -1)
     [[ -n $r ]] || die "nothing left to undo"
   fi
-  [[ -n ${R_N[$r]+x} ]] || die "no run '$r' in $LOG (see: ai-sandbox-undo)"
+  [[ -n ${R_N[$r]+x} ]] || die "no run '$r' in $LOG (see: $P_UNDO)"
   echo "$r"
 }
 
@@ -155,14 +162,14 @@ FORCED_N=0
 save_current() {        # save_current PATH
   exists "$1" || return 0
   FORCED_N=$((FORCED_N + 1))   # unique: one undo can save the same file several times in a second
-  local c="$STATE/backups/forced-$(date +%Y%m%d-%H%M%S)-$$-$FORCED_N-$(basename "$1")"
+  local c="$STATE/$P_STATE_BACKUPS/forced-$(date +%Y%m%d-%H%M%S)-$$-$FORCED_N-$(basename "$1")"
   (( DRY )) || "${P[@]}" cp -a "$1" "$c" || return 1
   echo "  saved:    current $1 -> $c"
 }
 
 undo_one() {            # undo_one PRIV OP A B C
   local priv=$1 op=$2 a=${3:-} b=${4:-} h=${5:-}
-  P=(); if [[ $priv == sudo && $EUID -ne 0 ]]; then P=(sudo); fi
+  P=(); if [[ $priv == sudo && $EUID -ne 0 ]]; then P=("$P_SUDO"); fi
 
   case $op in
     mkdir)
@@ -242,7 +249,7 @@ undo_one() {            # undo_one PRIV OP A B C
     hook)               # a = rc file, b = marker line, h = nl|nonl (did it end with a newline)
       if ! exists "$a" || ! grep -qxF -- "$b" "$a"; then echo "  gone:     hook in $a"; return 0; fi
       if (( ! DRY )); then
-        local t=$a.ai-sandbox-undo-tmp total last
+        local t=$a$P_UNDO_TMP_SUFFIX total last
         total=$(wc -l < "$a"); last=$(grep -nxF -- "$b" "$a" | tail -1 | cut -d: -f1)
         awk -v m="$b" '{ L[NR] = $0 } END {
             for (i = 1; i <= NR; i++)
@@ -255,7 +262,7 @@ undo_one() {            # undo_one PRIV OP A B C
       echo "  unhooked: $a (only our lines; your own edits stay)" ;;
 
     tmp)
-      [[ $a == *.ai-sandbox-tmp ]] || { warn "odd temp file name $a — skipped"; return 1; }
+      [[ $a == *"$P_TMP_SUFFIX" ]] || { warn "odd temp file name $a — skipped"; return 1; }
       if ! exists "$a"; then return 0; fi
       (( DRY )) || "${P[@]}" rm -f "$a" || { fail "rm $a"; return 1; }
       echo "  deleted:  leftover $a" ;;
@@ -348,7 +355,7 @@ do_undo() {             # do_undo RUN...
   done
   if (( total )); then
     echo; echo "$total change(s) skipped (see warnings). They stay in 'list'."
-    echo "Force them (the current versions are saved first):  $STATE/ai-sandbox-undo -f last"
+    echo "Force them (the current versions are saved first):  $STATE/$P_UNDO -f last"
     return 1
   fi
   (( DRY )) || echo "Done."
@@ -367,8 +374,8 @@ cmd_prune() {          # cmd_prune [DAYS] -> drop the backups of runs that are f
       IFS=$'\t' read -ra F <<<"${LINE[$run:$s]}"
       case ${F[3]} in replace|remove) ;; *) continue ;; esac
       local b=${F[5]:-}
-      [[ $b == "$STATE/backups/"* ]] && exists "$b" || continue
-      P=(); if [[ ${F[2]} == sudo && $EUID -ne 0 ]]; then P=(sudo); fi
+      [[ $b == "$STATE/$P_STATE_BACKUPS/"* ]] && exists "$b" || continue
+      P=(); if [[ ${F[2]} == sudo && $EUID -ne 0 ]]; then P=("$P_SUDO"); fi
       if (( DRY )); then echo "would delete $b"; else "${P[@]}" rm -rf "$b"; fi
       freed=$((freed + 1))
     done
@@ -383,7 +390,7 @@ cmd_purge() {
   for run in "${RUNS[@]}"; do n=$((n + $(open_count "$run"))); done
   if (( n && ! FORCE )); then
     echo "$n change(s) are not undone yet, so only the backups of undone runs go."
-    echo "(Full purge: 'ai-sandbox-undo all' first, or -f to forget them.)"
+    echo "(Full purge: '$P_UNDO all' first, or -f to forget them.)"
     cmd_prune; return
   fi
   # empty folders the sandbox created (their mkdir was undone or kept as "not
@@ -394,11 +401,11 @@ cmd_purge() {
       if [[ ${F[3]} == mkdir && -n ${DONE[$run:$s]:-} ]]; then dirs+=("${F[2]}"$'\t'"${F[4]}"); fi
     done
   done
-  if [[ -f $STATE/created-dirs ]]; then
-    while IFS= read -r d; do dirs+=("-"$'\t'"$d"); done < "$STATE/created-dirs"
+  if [[ -f $STATE/$P_STATE_CREATED ]]; then
+    while IFS= read -r d; do dirs+=("-"$'\t'"$d"); done < "$STATE/$P_STATE_CREATED"
   fi
   local alog=""
-  if (( EUID != 0 )); then alog=${XDG_STATE_HOME:-$HOME/.local/state}/aisup.log; fi
+  if (( EUID != 0 )); then alog=$P_AISUP_LOG; fi
   echo "Will delete: $STATE (log, backups, this undo tool)${alog:+ and $alog}"
   echo "and then every EMPTY folder the sandbox created. After this, undo is no longer possible."
   confirm "Purge?" || { echo "nothing done"; return 0; }
@@ -408,7 +415,7 @@ cmd_purge() {
   # deepest first
   while IFS=$'\t' read -r priv d; do
     [[ -n $d && -d $d && ! -L $d ]] || continue
-    P=(); if [[ $priv == sudo && $EUID -ne 0 ]]; then P=(sudo); fi
+    P=(); if [[ $priv == sudo && $EUID -ne 0 ]]; then P=("$P_SUDO"); fi
     if "${P[@]}" rmdir "$d" 2>/dev/null; then echo "  removed:  $d/"; fi
   done < <(printf '%s\n' "${dirs[@]}" | awk -F'\t' '{ print split($2, a, "/") "\t" $0 }' | sort -rn | uniq | cut -f2-)
   echo "Purged."
@@ -418,14 +425,14 @@ cmd_purge() {
 cmd=${1:-}; shift || true
 case $cmd in
   ""|list)
-    [[ $cmd != list ]] || deprecated list "ai-sandbox-undo"
+    [[ $cmd != list ]] || deprecated list "$P_UNDO"
     load
     found=0
     while IFS= read -r run; do
       [[ -n $run ]] || continue
       found=1; show_run "$run"; echo
     done < <(open_runs)
-    if (( found )); then echo "Undo with:  ai-sandbox-undo last | <RUN> | all"
+    if (( found )); then echo "Undo with:  $P_UNDO last | <RUN> | all"
     else echo "(nothing left to undo)"; fi
     ;;
   last) load; r=$(pick_run last) || exit 1; do_undo "$r" ;;
@@ -437,13 +444,13 @@ case $cmd in
     ;;
   purge) load; cmd_purge ;;
   # --- DEPRECATED: still work, will be removed in a future version ---
-  run)   deprecated "run RUN" "ai-sandbox-undo RUN"
+  run)   deprecated "run RUN" "$P_UNDO RUN"
          load; [[ -n ${1:-} ]] || usage; r=$(pick_run "$1") || exit 1; do_undo "$r" ;;
-  show)  deprecated show "ai-sandbox-undo (lists every run with its changes)"
+  show)  deprecated show "$P_UNDO (lists every run with its changes)"
          load; r=$(pick_run "${1:-last}") || exit 1; show_run "$r" ;;
   log)   deprecated log "cat $LOG"
          [[ -f $LOG ]] || die "no log at $LOG"; cat "$LOG" ;;
-  prune) deprecated "prune [DAYS]" "ai-sandbox-undo purge (before 'all' it only frees backups)"
+  prune) deprecated "prune [DAYS]" "$P_UNDO purge (before 'all' it only frees backups)"
          load; cmd_prune "${1:-}" ;;
   # ------------------------------------------------------------------
   -h|--help|help) usage ;;

@@ -7,8 +7,10 @@
 # sits next to it as <prefix><tool>. If an update (e.g. `claude update`)
 # put a new real program over the wrapper, this moves it aside and wraps it
 # again. It is silent unless it had to fix something, and it never asks for
-# sudo (for root-owned folders it only warns: run `ai-sandbox-admin list`).
+# sudo (for root-owned folders it only warns: run `<admin> list`).
 
-if [ "$(id -u)" != 0 ] && command -v ai-sandbox-admin >/dev/null 2>&1; then
-  ai-sandbox-admin verify -q
+ADMIN=""   # written by install: the installed admin program (full path)
+if [ "$(id -u)" != 0 ] && [ -x "$ADMIN" ]; then
+  "$ADMIN" verify -q
 fi
+unset ADMIN

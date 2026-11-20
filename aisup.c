@@ -1,5 +1,11 @@
 /*
- * aisup.c — a tiny seccomp "exec supervisor" for ai-sandbox.sh
+ * aisup.c — a tiny seccomp "exec supervisor" for the sandbox launcher
+ *
+ * Names and paths come from the launcher (paths.conf), through:
+ *   AISUP_NAME    tool name shown in the dialog
+ *   AISUP_DIALOG  zenity-compatible dialog program (unset = every ask is denied)
+ *   AISUP_TITLE   dialog title
+ *   AISUP_LOG     decision log file (unset = no log)
  *
  *   aisup <policy-file> </absolute/command> [args...]
  *
@@ -63,6 +69,8 @@ static int         nrules;
 static enum action default_action = ASK;
 static FILE       *logfp;
 static char        tool_name[128] = "The AI tool";   /* $AISUP_NAME, shown in the dialog */
+static char        dialog_prog[PATH_MAX];            /* $AISUP_DIALOG (zenity-compatible); empty = no dialog */
+static char        dialog_title[256] = "allow command?"; /* $AISUP_TITLE */
 
 static int parse_action(const char *w, enum action *out)
 {
@@ -208,13 +216,16 @@ out:
 
 /* ---------------------------------------------------------------- deciding */
 
-/* Desktop dialog via zenity. No display / no zenity / 60 s timeout = deny.
+/* Desktop dialog via $AISUP_DIALOG (zenity options). No display / no dialog
+ * program / 60 s timeout = deny.
  * (One dialog at a time: other execs wait until you answer.) */
 static int ask_user(const char *cmd)
 {
+    if (!dialog_prog[0]) return 0;
     if (!getenv("WAYLAND_DISPLAY") && !getenv("DISPLAY")) return 0;
 
-    char text[CMD_MAX + sizeof tool_name + 32];
+    char text[CMD_MAX + sizeof tool_name + 32], title[sizeof dialog_title + 16];
+    snprintf(title, sizeof title, "--title=%s", dialog_title);
     snprintf(text, sizeof text, "%s wants to run:\n\n%s", tool_name, cmd);
 
     pid_t pid = fork();
@@ -222,8 +233,7 @@ static int ask_user(const char *cmd)
     if (pid == 0) {
         int null = open("/dev/null", O_RDWR);          /* keep the TUI clean */
         if (null >= 0) { dup2(null, 0); dup2(null, 1); dup2(null, 2); }
-        execlp("zenity", "zenity", "--question", "--no-markup",
-               "--title=AI sandbox: allow command?",
+        execlp(dialog_prog, dialog_prog, "--question", "--no-markup", title,
                "--ok-label=Allow", "--cancel-label=Deny",
                "--timeout=60", "--width=600", "--text", text, (char *)NULL);
         _exit(127);
@@ -339,16 +349,24 @@ int main(int argc, char **argv)
     if (name && *name) snprintf(tool_name, sizeof tool_name, "%s", name);
     unsetenv("AISUP_NAME");
 
-    /* Log file: $AISUP_LOG or ~/.local/state/aisup.log (stderr belongs to the TUI). */
-    char deflog[PATH_MAX];
+    /* Dialog program + title (set by the launcher from paths.conf). */
+    const char *dlg = getenv("AISUP_DIALOG"), *ttl = getenv("AISUP_TITLE");
+    if (dlg && *dlg) snprintf(dialog_prog, sizeof dialog_prog, "%s", dlg);
+    else fprintf(stderr, "aisup: AISUP_DIALOG not set: every 'ask' is denied\n");
+    if (ttl && *ttl) snprintf(dialog_title, sizeof dialog_title, "%s", ttl);
+    unsetenv("AISUP_DIALOG");
+    unsetenv("AISUP_TITLE");
+
+    /* Log file: $AISUP_LOG, set by the launcher (stderr belongs to the TUI). */
     const char *logpath = getenv("AISUP_LOG");
-    if (!logpath) {
-        const char *home = getenv("HOME");
-        snprintf(deflog, sizeof deflog, "%s/.local/state/aisup.log", home ? home : "/tmp");
-        logpath = deflog;
+    if (logpath && *logpath) {
+        logfp = fopen(logpath, "a");
+        if (logfp) setvbuf(logfp, NULL, _IOLBF, 0);
+        else fprintf(stderr, "aisup: cannot open log %s: %s\n", logpath, strerror(errno));
+    } else {
+        fprintf(stderr, "aisup: AISUP_LOG not set: decisions are not logged\n");
     }
-    logfp = fopen(logpath, "a");
-    if (logfp) setvbuf(logfp, NULL, _IOLBF, 0);
+    unsetenv("AISUP_LOG");
 
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) < 0) { perror("socketpair"); return 1; }

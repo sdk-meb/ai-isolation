@@ -11,42 +11,50 @@
 # =============================================================================
 set -u
 
-SB="${AI_SANDBOX_BIN:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/ai-sandbox.sh}"
+HERE="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+source "$HERE/lib.sh"                    # paths.conf: names and folders (P_*)
+SB="${AI_SANDBOX_BIN:-$HERE/$P_SRC_LAUNCHER}"
 pass=0 fail=0
+q() { printf '%q' "$1"; }                # a value, quoted for the test code
 
 # t "<description>" '<bash code that must exit 0 inside the sandbox>'
 t() {
-  if bash "$SB" run shell -c "$2" </dev/null >/dev/null 2>&1; then
+  if bash "$SB" run "$P_TEST_PROFILE" -c "$2" </dev/null >/dev/null 2>&1; then
     echo "PASS  $1"; pass=$((pass + 1))
   else
     echo "FAIL  $1"; fail=$((fail + 1))
   fi
 }
 
-# --- secrets are invisible ---
-t "no ~/.ssh"                    'test ! -e ~/.ssh'
-t "no ~/.gnupg"                  'test ! -e ~/.gnupg'
-t "no shell history / rc files"  'test ! -e ~/.zsh_history && test ! -e ~/.zshrc'
+# --- secrets are invisible (every entry of the secrets list) ---
+secrets_load "$HERE"                     # this file sits in the lib folder, next to the list
+read -ra rcs <<<"$P_USER_RC"
+for s in "${SECRETS[@]}" "${rcs[@]}"; do
+  t "no $(tildify "$s")"         "test ! -e $(q "$s")"
+done
+t "no shell history"             'test ! -e ~/.zsh_history && test ! -e ~/.bash_history'
 t "no ssh-agent socket"          'test -z "${SSH_AUTH_SOCK:-}"'
 t "no D-Bus session"             'test -z "${DBUS_SESSION_BUS_ADDRESS:-}"'
 
 # --- system and sandbox config are read-only ---
-t "/usr is read-only"            '! touch /usr/.ai-sandbox-test'
-t "/etc is read-only"            '! touch /etc/.ai-sandbox-test'
-t "sandbox config invisible"     'test ! -e ~/.config/ai-sandbox && test ! -e ~/.local/share/ai-sandbox'
+read -ra ro <<<"$P_HOST_RO"
+for d in "${ro[@]}"; do
+t "$d is read-only"              "! touch $(q "$d/.$P_NAME-test")"
+done
+t "sandbox config invisible"     "test ! -e $(q "$P_USER_CONF") && test ! -e $(q "$P_LEGACY_DATA")"
 
 # --- project works ---
-t "project is writable"          'touch .ai-sandbox-test && rm .ai-sandbox-test'
+t "project is writable"          "touch $(q ".$P_NAME-test") && rm $(q ".$P_NAME-test")"
 t "git works"                    'git --version'
 
 # --- process isolation ---
-t "own PID namespace"            'test "$(cat /proc/1/comm)" = bwrap'
+t "own PID namespace"            "test \"\$(cat /proc/1/comm)\" = $(q "$(basename "$P_BWRAP")")"
 t "host processes invisible"     'test "$(ls /proc | grep -c "^[0-9]")" -lt 10'
-t "cannot become root"           '! sudo -n true'
-t "no sandbox in the sandbox"    'test -d /run/.ai-sandbox && test "$AI_SANDBOX" = shell'
+t "cannot become root"           "! $(q "$P_SUDO") -n true"
+t "no sandbox in the sandbox"    "test -d $(q "$P_INSIDE_MARKER") && test \"\$AI_SANDBOX\" = $(q "$P_TEST_PROFILE")"
 
 # --- network is on (the tools need their API) ---
-t "DNS works"                    'getent hosts api.anthropic.com'
+t "DNS works"                    "getent hosts $(q "$P_CHECK_DNS_HOST")"
 
 echo
 echo "$pass passed, $fail failed"

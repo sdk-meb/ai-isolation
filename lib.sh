@@ -1,8 +1,9 @@
 # lib.sh — shared helpers for ai-sandbox and ai-sandbox-admin.
 # This file is SOURCED by both scripts, never run on its own.
 
-die()  { echo "ai-sandbox: $*" >&2; exit 1; }
-warn() { echo "ai-sandbox: warning: $*" >&2; }
+# (named after paths.conf `name` once it is loaded, below)
+die()  { echo "${P_NAME:-sandbox}: $*" >&2; exit 1; }
+warn() { echo "${P_NAME:-sandbox}: warning: $*" >&2; }
 
 # Remove spaces at both ends.
 trim() {
@@ -20,6 +21,81 @@ expand_home() {
   fi
   printf '%s' "$v"
 }
+
+# =============================================================================
+# paths.conf — every name, folder and file name the scripts use (no names in
+# the code). It sits next to this file; each "key = value" becomes P_<KEY>
+# (e.g. system-lib -> P_SYSTEM_LIB). FAIL CLOSED: anything wrong stops here.
+# =============================================================================
+# paths_expand VALUE -> "~" at the start of each word = $HOME, {key} = an
+# earlier key, {uid} = your user id
+paths_expand() {
+  local v=$1 out="" w ref var sep=""
+  local -a words
+  read -ra words <<<"$v"
+  for w in "${words[@]}"; do
+    if   [[ $w == "~" ]];   then w=$HOME
+    elif [[ $w == "~/"* ]]; then w="$HOME/${w:2}"; fi
+    out+="$sep$w"; sep=" "
+  done
+  while [[ $out =~ \{([a-z][a-z0-9-]*)\} ]]; do
+    ref=${BASH_REMATCH[1]}
+    if [[ $ref == uid ]]; then var=$(id -u)
+    else
+      var=P_${ref//-/_}; var=${var^^}
+      [[ -n ${!var+x} ]] || { echo "unknown {$ref} (define it above)"; return 1; }
+      var=${!var}
+    fi
+    out=${out//"{$ref}"/"$var"}
+  done
+  printf '%s' "$out"
+}
+
+# paths_load FILE -> sets P_<KEY> for every line; $XDG_* override xdg-*
+paths_load() {
+  local file=$1 line key val var n=0
+  [[ -f $file ]] || { echo "$file: not found" >&2; return 1; }
+  while IFS= read -r line || [[ -n $line ]]; do
+    n=$((n + 1))
+    line=$(trim "${line%%#*}")
+    [[ -n $line ]] || continue
+    key=$(trim "${line%%=*}")
+    if [[ $line != *=* || ! $key =~ ^[a-z][a-z0-9-]*$ ]]; then
+      echo "$file line $n: not understood: '$line' (use: key = value)" >&2; return 1
+    fi
+    case $key in
+      xdg-config)  val=${XDG_CONFIG_HOME:-} ;;
+      xdg-state)   val=${XDG_STATE_HOME:-} ;;
+      xdg-data)    val=${XDG_DATA_HOME:-} ;;
+      xdg-cache)   val=${XDG_CACHE_HOME:-} ;;
+      xdg-runtime) val=${XDG_RUNTIME_DIR:-} ;;
+      *)           val="" ;;
+    esac
+    if [[ -z $val ]]; then
+      val=$(paths_expand "$(trim "${line#*=}")") || { echo "$file line $n: $val" >&2; return 1; }
+    fi
+    var=P_${key//-/_}; var=${var^^}
+    printf -v "$var" '%s' "$val"
+  done < "$file"
+  # every key the scripts use must be there (an empty system-lib or
+  # secrets-list must never quietly mean "nothing")
+  for key in name admin undo supervisor real-prefix wrapper-tag hook-mark tmp-suffix \
+             undo-tmp-suffix test-profile dialog-title src-launcher src-admin src-undo \
+             src-supervisor install-files tools-file policy-file secrets-list secrets-conf \
+             check-script hook-script log-file state-backups state-created xdg-config \
+             xdg-state xdg-data xdg-cache xdg-runtime system-bin system-lib system-etc \
+             system-state system-rc user-bin user-lib user-rc user-conf user-state \
+             runtime-dir aisup-log legacy-data legacy-desktop-tag desktop-user bwrap dialog \
+             sudo cc cc-flags cc-libs seccomp-header inside-marker inside-io inside-path \
+             inside-shell host-ro host-links host-ro-try home-ro-try pass-env gui-dev-try \
+             gui-ro refuse-project search-dirs desktop-dirs home-scan aliases check-dns-host; do
+    var=P_${key//-/_}; var=${var^^}
+    [[ -n ${!var:-} ]] || { echo "$file: missing key '$key'" >&2; return 1; }
+  done
+}
+
+PATHS_CONF="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/paths.conf"
+paths_load "$PATHS_CONF" || { echo "refusing to start: fix $PATHS_CONF" >&2; exit 1; }
 
 # "/home/<user>/x" -> "~/x"  so one config line works for every user
 tildify() {
@@ -58,7 +134,7 @@ conf_load() {
     fi
     [[ $section == "$want" ]] || continue
 
-    if [[ $line != *=* ]]; then echo "tools.conf [$want]: bad line: $line" >&2; return 2; fi
+    if [[ $line != *=* ]]; then echo "$(basename "$file") [$want]: bad line: $line" >&2; return 2; fi
     key=$(trim "${line%%=*}")
     val=$(expand_home "$(trim "${line#*=}")")
 
@@ -78,11 +154,11 @@ conf_load() {
       exec-allow) T_EXECALLOW+=("$val") ;;
       runs)       read -ra words <<<"$val"; T_RUNS+=("${words[@]}") ;;
       desktop)    T_DESKTOP+=("$val") ;;
-      *) echo "tools.conf [$want]: unknown key '$key'" >&2; return 2 ;;
+      *) echo "$(basename "$file") [$want]: unknown key '$key'" >&2; return 2 ;;
     esac
   done < "$file"
   if (( found == 0 && (${#T_EXECS[@]} > 1 || ${#T_WRAPS[@]} > 1) && ${#T_EXECS[@]} != ${#T_WRAPS[@]} )); then
-    echo "tools.conf [$want]: ${#T_EXECS[@]} 'exec' but ${#T_WRAPS[@]} 'wrapped' lines — each wrapped program needs its own exec" >&2
+    echo "$(basename "$file") [$want]: ${#T_EXECS[@]} 'exec' but ${#T_WRAPS[@]} 'wrapped' lines — each wrapped program needs its own exec" >&2
     return 2
   fi
   if (( found == 0 )); then conf_shared_hints "$file" "$want"; fi
@@ -104,9 +180,9 @@ conf_load() {
 # list is missing, unsafe, empty or has a line we don't understand, nothing
 # starts (a missing list must never mean "no secrets").
 # =============================================================================
-SECRETS_ROOT_LIB=/usr/local/lib/ai-sandbox
-SECRETS_CONF=/etc/ai-sandbox/secrets.conf
-SECRETS_USER_CONF=${XDG_CONFIG_HOME:-$HOME/.config}/ai-sandbox/secrets.conf
+SECRETS_ROOT_LIB=$P_SYSTEM_LIB
+SECRETS_CONF=$P_SYSTEM_ETC/$P_SECRETS_CONF
+SECRETS_USER_CONF=$P_USER_CONF/$P_SECRETS_CONF
 
 # secrets_file_safe FILE STRICT  ->  prints why FILE can't be trusted (exit 1),
 # or nothing (exit 0). Safe = a regular file (after resolving symlinks), owned
@@ -146,10 +222,10 @@ secrets_parse() {
     verb=${line%%[[:space:]]*}
     path=$(trim "${line#"$verb"}")
     if [[ $words != *" $verb "* || -z $path ]]; then
-      echo "ai-sandbox: $file line $n: not understood: '$line' (use:${words% })" >&2; return 1
+      echo "$P_NAME: $file line $n: not understood: '$line' (use:${words% })" >&2; return 1
     fi
     path=$(expand_home "$path")
-    [[ $path == /* ]] || { echo "ai-sandbox: $file line $n: '$path' is not a full path (use ~/... or /...)" >&2; return 1; }
+    [[ $path == /* ]] || { echo "$P_NAME: $file line $n: '$path' is not a full path (use ~/... or /...)" >&2; return 1; }
     case $verb in
       deny)  SECRETS+=("$path") ;;
       allow) keep=(); for s in "${SECRETS[@]}"; do [[ $s == "$path" ]] || keep+=("$s"); done
@@ -165,10 +241,11 @@ secrets_load() {
   local lib=$1 strict=no why
   [[ $(readlink -m -- "$lib") == "$SECRETS_ROOT_LIB" ]] && strict=yes
   SECRETS=()
-  why=$(secrets_file_safe "$lib/secrets.list" "$strict") \
+  local list=$lib/$P_SECRETS_LIST
+  why=$(secrets_file_safe "$list" "$strict") \
     || die "refusing to start: the secrets list can't be trusted: $why (reinstall: bash install.sh)"
-  secrets_parse "$lib/secrets.list" deny || die "refusing to start: fix $lib/secrets.list"
-  (( ${#SECRETS[@]} )) || die "refusing to start: $lib/secrets.list has no 'deny' lines"
+  secrets_parse "$list" deny || die "refusing to start: fix $list"
+  (( ${#SECRETS[@]} )) || die "refusing to start: $list has no 'deny' lines"
   # yours first, the admin's last: /etc has the final word
   if [[ -e $SECRETS_USER_CONF || -L $SECRETS_USER_CONF ]]; then
     why=$(secrets_file_safe "$SECRETS_USER_CONF" no) \
@@ -274,7 +351,7 @@ is_wrapper() {
   [[ -f $1 && ! -L $1 ]] || return 1
   local head
   head=$(head -c 256 "$1" 2>/dev/null | tr -d '\0')
-  [[ $head == *"# ai-sandbox wrapper"* ]]
+  [[ $head == *"# $P_WRAPPER_TAG"* ]]
 }
 
 # ensure_conf CONF_DIR DEFAULTS_DIR  ->  create the user's config from the
@@ -282,7 +359,7 @@ is_wrapper() {
 ensure_conf() {
   local conf=$1 defs=$2 f
   act_mkdir "$conf" 700
-  for f in tools.conf policy.conf; do
+  for f in "$P_TOOLS_FILE" "$P_POLICY_FILE"; do
     if [[ ! -f $conf/$f ]]; then
       [[ -f $defs/$f ]] || die "default $f not found in $defs"
       act_install "$defs/$f" "$conf/$f" 600
@@ -291,7 +368,7 @@ ensure_conf() {
   done
   local kind=user
   [[ $(readlink -m -- "$defs") == "$SECRETS_ROOT_LIB" ]] && kind=user-root
-  ensure_secrets_conf "$conf/secrets.conf" "$kind" 600
+  ensure_secrets_conf "$conf/$P_SECRETS_CONF" "$kind" 600
 }
 
 # tool_status  ->  status of the tool conf_load just loaded (real paths):
@@ -321,10 +398,10 @@ tool_status() {
 # removed_tools  ->  "NAME<TAB>RUN" for every `ai-sandbox-admin remove NAME`
 # in the action log that is not undone (newest first)
 removed_tools() {
-  local log; log=$(act_state_dir)/actions.log
+  local log; log=$(act_state_dir)/$P_LOG_FILE
   [[ -f $log ]] || return 0
-  awk -F'\t' '
-    $1 == "RUN"  { if ($5 ~ /^ai-sandbox-admin remove [A-Za-z0-9_-]+ *$/) { split($5, a, " "); name[$2] = a[3]; order[++n] = $2 }; next }
+  awk -F'\t' -v adm="$P_ADMIN" '
+    $1 == "RUN"  { if (index($5, adm " remove ") == 1 && $5 ~ / remove [A-Za-z0-9_-]+ *$/) { split($5, a, " "); name[$2] = a[3]; order[++n] = $2 }; next }
     $1 == "UNDO" { undone[$2]++; next }
                  { changes[$1]++ }
     END { for (i = n; i >= 1; i--) { r = order[i]
@@ -366,7 +443,7 @@ list_tools() {
   done
   while IFS=$'\t' read -r name run; do
     [[ -n $name && -z ${seen[$name]:-} ]] || continue
-    printf '  %-12s %-4s %-11s %s\n' "$name" - removed "back with:  ai-sandbox-undo $run"; used[removed]=1
+    printf '  %-12s %-4s %-11s %s\n' "$name" - removed "back with:  $P_UNDO $run"; used[removed]=1
   done < <(removed_tools)
 
   # legend: only the statuses shown
@@ -374,10 +451,10 @@ list_tools() {
   [[ -z ${used[boxed]:-} ]]      || echo "  boxed       sandboxed: every caller gets the sandbox"
   [[ -z ${used[not-synced]:-} ]] || echo "  not-synced  in tools.conf but not wrapped yet: runs UNSANDBOXED"
   [[ -z ${used[replaced]:-} ]]   || echo "  replaced    an update put a new program over the wrapper: runs UNSANDBOXED"
-  [[ -z ${used[orphan]:-} ]]     || echo "  orphan      real program gone (package removed?): ai-sandbox-admin remove <tool>"
+  [[ -z ${used[orphan]:-} ]]     || echo "  orphan      real program gone (package removed?): $P_ADMIN remove <tool>"
   [[ -z ${used[missing]:-} ]]    || echo "  missing     the program is not installed"
-  [[ -z ${used[removed]:-} ]]    || echo "  removed     taken out with 'ai-sandbox-admin remove' (its data is kept)"
-  [[ -z ${used[broken]:-} ]]     || echo "  broken      syntax error in tools.conf"
+  [[ -z ${used[removed]:-} ]]    || echo "  removed     taken out with '$P_ADMIN remove' (its data is kept)"
+  [[ -z ${used[broken]:-} ]]     || echo "  broken      syntax error in $P_TOOLS_FILE"
   return 0
 }
 
@@ -415,8 +492,8 @@ PRIV=()                 # (sudo) while a caller works in a root-owned folder
 ACT_DESC="" ACT_RUN="" ACT_SEQ=0 ACT_DIR="" _ACT_TOTAL=0
 
 act_state_dir() {
-  if (( EUID == 0 )); then echo /var/lib/ai-sandbox
-  else echo "${XDG_STATE_HOME:-$HOME/.local/state}/ai-sandbox"; fi
+  if (( EUID == 0 )); then echo "$P_SYSTEM_STATE"
+  else echo "$P_USER_STATE"; fi
 }
 
 # act_begin "command line"  ->  start logging (the RUN header is written lazily,
@@ -428,11 +505,11 @@ act_begin() { ACT_DESC=$*; ACT_RUN=""; ACT_SEQ=0; ACT_DIR=$(act_state_dir); }
 _act_state_mk() {
   local d=$ACT_DIR p
   local -a made=()
-  [[ -d $d/backups ]] && return 0
+  [[ -d $d/$P_STATE_BACKUPS ]] && return 0
   p=$d
   while [[ ! -e $p ]]; do made=("$p" "${made[@]}"); p=$(dirname "$p"); done
-  mkdir -p "$d/backups"; chmod 700 "$d" "$d/backups"
-  for p in "${made[@]}"; do [[ $p == "$d" ]] || printf '%s\n' "$p" >> "$d/created-dirs"; done
+  mkdir -p "$d/$P_STATE_BACKUPS"; chmod 700 "$d" "$d/$P_STATE_BACKUPS"
+  for p in "${made[@]}"; do [[ $p == "$d" ]] || printf '%s\n' "$p" >> "$d/$P_STATE_CREATED"; done
 }
 
 _act_init() {
@@ -440,16 +517,20 @@ _act_init() {
   _act_state_mk
   # keep a copy of the undo tool next to the log: it must work even after
   # an uninstall (or after undoing the install) removed the installed one
-  local u
-  for u in /usr/local/bin/ai-sandbox-undo "$HOME/.local/bin/ai-sandbox-undo"; do
-    if [[ -f $u ]]; then
-      cmp -s "$u" "$ACT_DIR/ai-sandbox-undo" || install -m 755 "$u" "$ACT_DIR/ai-sandbox-undo"
-      break
-    fi
-  done
+  if   [[ -f $P_SYSTEM_BIN/$P_UNDO ]]; then act_keep_undo "$P_SYSTEM_BIN/$P_UNDO" "$P_SYSTEM_LIB"
+  elif [[ -f $P_USER_BIN/$P_UNDO ]];   then act_keep_undo "$P_USER_BIN/$P_UNDO" "$P_USER_LIB"; fi
   ACT_RUN="$(date +%Y%m%d-%H%M%S)-$$"
   printf 'RUN\t%s\t%s\t%s\t%s\n' "$ACT_RUN" "$(date '+%F %T')" "$(id -un)" \
-    "$(tr '\t\n' '  ' <<<"$ACT_DESC")" >> "$ACT_DIR/actions.log"
+    "$(tr '\t\n' '  ' <<<"$ACT_DESC")" >> "$ACT_DIR/$P_LOG_FILE"
+}
+
+# act_keep_undo UNDO LIBDIR -> copy the undo tool, with the lib.sh and
+# paths.conf it reads, into the state folder (it looks next to itself first)
+act_keep_undo() {
+  local f
+  [[ -f $2/lib.sh && -f $2/paths.conf ]] || return 0
+  cmp -s "$1" "$ACT_DIR/$P_UNDO" || install -m 755 "$1" "$ACT_DIR/$P_UNDO"
+  for f in lib.sh paths.conf; do cmp -s "$2/$f" "$ACT_DIR/$f" || install -m 644 "$2/$f" "$ACT_DIR/$f"; done
 }
 
 _act_ok() {             # paths with a tab or newline would break the log
@@ -462,15 +543,15 @@ _act_log() {            # _act_log OP ARG...   (call it BEFORE making the change
   _act_init
   ACT_SEQ=$((ACT_SEQ + 1))
   local priv=- IFS=$'\t'
-  (( ${#PRIV[@]} == 0 )) || priv=sudo
-  printf '%s\n' "$ACT_RUN$IFS$ACT_SEQ$IFS$priv$IFS$*" >> "$ACT_DIR/actions.log"
+  (( ${#PRIV[@]} == 0 )) || priv=sudo     # log keyword, not the program
+  printf '%s\n' "$ACT_RUN$IFS$ACT_SEQ$IFS$priv$IFS$*" >> "$ACT_DIR/$P_LOG_FILE"
   _ACT_TOTAL=$((_ACT_TOTAL + 1))
   if [[ ${AI_SANDBOX_TEST_CRASH_AFTER:-0} == "$_ACT_TOTAL" ]]; then kill -KILL $$; fi
 }
 
 _act_backup() {         # _act_backup PATH -> prints the backup path (call _act_init first)
   [[ -n $ACT_DESC ]] || { printf -- -; return 0; }
-  local b="$ACT_DIR/backups/$ACT_RUN-$((ACT_SEQ + 1))-$(basename "$1")"
+  local b="$ACT_DIR/$P_STATE_BACKUPS/$ACT_RUN-$((ACT_SEQ + 1))-$(basename "$1")"
   "${PRIV[@]}" rm -rf "$b"                       # a half-made copy from a stopped run
   "${PRIV[@]}" cp -a "$1" "$b" || return 1
   printf '%s' "$b"
@@ -503,7 +584,7 @@ act_mkdir() {           # act_mkdir DIR [MODE]  (like mkdir -p; logs each new le
 ACT_TMP=""
 _act_tmp() {
   local f=$1 mode=${2:-644}
-  ACT_TMP=$1.ai-sandbox-tmp
+  ACT_TMP=$1$P_TMP_SUFFIX
   [[ $mode != keep ]] || mode=$(stat -c %a "$f" 2>/dev/null || echo 644)
   if [[ ! -e $ACT_TMP && ! -L $ACT_TMP ]]; then _act_log tmp "$ACT_TMP"; fi
   "${PRIV[@]}" tee "$ACT_TMP" >/dev/null || return 1

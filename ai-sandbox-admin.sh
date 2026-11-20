@@ -34,39 +34,37 @@
 set -euo pipefail
 
 SRC="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+LIB_DIR=""      # written by install: the installed lib folder (empty = source folder)
 
-# --- where the programs live ---------------------------------------------------
-SYS_BIN=/usr/local/bin                SYS_LIB=/usr/local/lib/ai-sandbox     # root install
-USR_BIN=$HOME/.local/bin              USR_LIB=$HOME/.local/lib/ai-sandbox   # user install
+# shellcheck source=lib.sh
+source "${LIB_DIR:-$SRC}/lib.sh"      # also loads paths.conf: every name and folder (P_*)
+
+# --- where the programs live (paths.conf) ----------------------------------------
+SYS_BIN=$P_SYSTEM_BIN                 SYS_LIB=$P_SYSTEM_LIB     # root install
+USR_BIN=$P_USER_BIN                   USR_LIB=$P_USER_LIB       # user install
 
 # --- per-user files (always in the user's home) --------------------------------
-CONF=${XDG_CONFIG_HOME:-$HOME/.config}/ai-sandbox     # tools.conf, policy.conf
-TOOLS=$CONF/tools.conf
-DATA=${XDG_DATA_HOME:-$HOME/.local/share}
+CONF=$P_USER_CONF                     # tools.conf, policy.conf, secrets.conf
+TOOLS=$CONF/$P_TOOLS_FILE
 # left over from the old PATH-wrapper design; only cleaned up now
-OLD_WRAP=$DATA/ai-sandbox/bin
-OLD_DBACK=$DATA/ai-sandbox/desktop-backup
-APPS=$DATA/applications
-MARK="# ai-sandbox: keep sandbox wrappers first in PATH"   # rc-file marker (kept for uninstall)
-
-for l in "$SRC/lib.sh" "$SYS_LIB/lib.sh" "$USR_LIB/lib.sh"; do
-  if [[ -f $l ]]; then source "$l"; break; fi
-done
-declare -F die >/dev/null || { echo "ai-sandbox-admin: lib.sh not found" >&2; exit 1; }
+OLD_WRAP=$P_LEGACY_DATA/bin
+OLD_DBACK=$P_LEGACY_DATA/desktop-backup
+APPS=$P_DESKTOP_USER
+MARK="# $P_HOOK_MARK"                 # rc-file marker (kept for uninstall)
 
 # which install is active (root install wins: it is the preferred one)
-runner()        { if [[ -x $SYS_BIN/ai-sandbox ]]; then echo "$SYS_BIN/ai-sandbox"
-                  elif [[ -x $USR_BIN/ai-sandbox ]]; then echo "$USR_BIN/ai-sandbox"
+runner()        { if [[ -x $SYS_BIN/$P_NAME ]]; then echo "$SYS_BIN/$P_NAME"
+                  elif [[ -x $USR_BIN/$P_NAME ]]; then echo "$USR_BIN/$P_NAME"
                   else return 1; fi; }
-installed_lib() { if [[ -x $SYS_BIN/ai-sandbox ]]; then echo "$SYS_LIB"
-                  elif [[ -x $USR_BIN/ai-sandbox ]]; then echo "$USR_LIB"
+installed_lib() { if [[ -x $SYS_BIN/$P_NAME ]]; then echo "$SYS_LIB"
+                  elif [[ -x $USR_BIN/$P_NAME ]]; then echo "$USR_LIB"
                   else echo "$SRC"; fi; }
 
 # deprecated OLD NEW -> warn; the old form still works until it is removed
-deprecated() { echo "ai-sandbox-admin: '$1' is deprecated and will be removed in a future version; use: $2" >&2; }
+deprecated() { echo "$P_ADMIN: '$1' is deprecated and will be removed in a future version; use: $2" >&2; }
 
 need_user() {
-  [[ $EUID -ne 0 ]] || die "run this as your normal user: the config is per user (~/.config/ai-sandbox)"
+  [[ $EUID -ne 0 ]] || die "run this as your normal user: the config is per user ($(tildify "$CONF"))"
 }
 
 # -----------------------------------------------------------------------------
@@ -117,26 +115,26 @@ choose_many() {  # choose_many "prompt" item...  -> CHOICES (0-based), e.g. "1 4
 # (system folders + YOUR home only)
 # -----------------------------------------------------------------------------
 search_bins() {
-  find -L /usr/bin /usr/sbin /usr/local/bin /usr/games /opt /usr/share /usr/lib /snap/bin \
-       "$HOME/.local/bin" "$HOME/.local/share" "$HOME/Applications" "$HOME/bin" \
-       "$HOME/.npm-global/bin" "$HOME/.bun/bin" "$HOME/.cargo/bin" "$HOME/.deno/bin" \
-       -maxdepth 3 -type f -perm /111 -iname "*$1*" 2>/dev/null \
-    | grep -v -e '/ai-sandbox' -e '/\.ai-real-' -e '\.desktop$' | sort -u || true
+  local -a dirs
+  read -ra dirs <<<"$P_SEARCH_DIRS"
+  find -L "${dirs[@]}" -maxdepth 3 -type f -perm /111 -iname "*$1*" 2>/dev/null \
+    | grep -vF -e "/$P_NAME" -e "/$P_REAL_PREFIX" | grep -v '\.desktop$' | sort -u || true
 }
 search_desktop() {
-  local f
-  for f in /usr/share/applications/*.desktop /usr/local/share/applications/*.desktop \
-           "$APPS"/*.desktop; do
+  local f d
+  local -a dirs
+  read -ra dirs <<<"$P_DESKTOP_DIRS"
+  for d in "${dirs[@]}"; do for f in "$d"/*.desktop; do
     [[ -f $f ]] || continue
-    if grep -qx 'X-AI-Sandbox=true' "$f"; then continue; fi       # one of ours
+    if grep -qxF "$P_LEGACY_DESKTOP_TAG" "$f"; then continue; fi    # one of ours
     if grep -qiE "^(Name|Exec)=.*$1" "$f"; then echo "$f"; fi
-  done
+  done; done
 }
 
 # DEPRECATED: only reachable through `ai-sandbox-admin search`
 cmd_search() {
   local q=${1:-}
-  [[ $q =~ ^[A-Za-z0-9._-]+$ ]] || die "usage: ai-sandbox-admin search <name>"
+  [[ $q =~ ^[A-Za-z0-9._-]+$ ]] || die "usage: $P_ADMIN search <name>"
   echo "Programs:";       search_bins "$q"    | sed 's/^/  /'
   echo "Menu launchers:"; search_desktop "$q" | sed 's/^/  /'
 }
@@ -151,9 +149,9 @@ wrapper_text() {     # wrapper_text NAME PRE RUNNER [ORIG]  (ORIG = an extra pro
   [[ -z ${4:-} ]] || via="--via '$4' "
   cat <<EOF
 #!/bin/sh
-# ai-sandbox wrapper — runs '$1' sandboxed (made by ai-sandbox-admin).
+# $P_WRAPPER_TAG — runs '$1' sandboxed (made by $P_ADMIN).
 # Real program: $2
-# Undo: ai-sandbox-admin remove $1   (or: ai-sandbox-admin reset)
+# Undo: $P_ADMIN remove $1   (or: $P_ADMIN reset)
 exec $3 run $via$1 "\$@"
 EOF
 }
@@ -162,7 +160,7 @@ EOF
 # after a wrong password; false = no sudo, change nothing
 sudo_first() {
   while :; do
-    if sudo -v; then return 0; fi
+    if "$P_SUDO" -v; then return 0; fi
     ask_yn "sudo failed (wrong password?). Try again?" y || return 1
   done
 }
@@ -172,10 +170,10 @@ sudo_first() {
 priv_for() {
   PRIV=()
   [[ -w $1 ]] && return 0
-  if [[ $2 == quiet ]] || ! command -v sudo >/dev/null; then return 1; fi
-  echo "note:       $1 is not writable by you, using sudo"
-  sudo -v || return 1                                   # password now, or give up cleanly
-  PRIV=(sudo)
+  if [[ $2 == quiet ]] || ! command -v "$P_SUDO" >/dev/null; then return 1; fi
+  echo "note:       $1 is not writable by you, using $P_SUDO"
+  "$P_SUDO" -v || return 1                              # password now, or give up cleanly
+  PRIV=("$P_SUDO")
 }
 
 # wrap_original NAME ORIG PRE RUNNER MODE [extra]
@@ -193,7 +191,7 @@ wrap_original() {
     # the real program is gone: typically `apt remove` of a diverted package
     # (dpkg deletes the diverted file but knows nothing about our wrapper)
     warn "[$name] the real program $pre is gone (package removed?) — $orig is an orphan wrapper."
-    warn "        clean up with:  ai-sandbox-admin remove $name"
+    warn "        clean up with:  $P_ADMIN remove $name"
     return 0
   fi
   if is_wrapper "$orig"; then
@@ -212,7 +210,7 @@ wrap_original() {
   fi
 
   priv_for "$(dirname "$orig")" "$mode" \
-    || { warn "[$name] can't write $(dirname "$orig"): run 'ai-sandbox-admin list'"; return 0; }
+    || { warn "[$name] can't write $(dirname "$orig"): run '$P_ADMIN list'"; return 0; }
 
   # Re-wrap after an update: the log already says "wrapper at $orig, real
   # program at $pre", and that is exactly what we restore. So this is NOT
@@ -300,7 +298,7 @@ legacy_cleanup() {
   local f b
   if [[ -d $OLD_WRAP ]]; then act_rm "$OLD_WRAP"; echo "removed:    $OLD_WRAP (old PATH wrappers)"; fi
   for f in "$APPS"/*.desktop; do
-    [[ -f $f ]] && grep -qx 'X-AI-Sandbox=true' "$f" || continue
+    [[ -f $f ]] && grep -qxF "$P_LEGACY_DESKTOP_TAG" "$f" || continue
     act_rm "$f"; echo "removed:    $f (old sandboxed launcher)"
     b="$OLD_DBACK/$(basename "$f")"
     if [[ -f $b ]]; then act_mv "$b" "$f"; echo "restored:   $f"; fi
@@ -331,11 +329,11 @@ cmd_sync() {
   legacy_cleanup
 
   for name in $(conf_tools "$TOOLS"); do
-    [[ $name != shell ]] || { warn "'shell' is reserved, skipped"; continue; }
+    [[ $name != "$P_TEST_PROFILE" ]] || { warn "'$name' is reserved, skipped"; continue; }
     conf_load "$TOOLS" "$name" || die "fix [$name] in $TOOLS"
     if [[ -z $T_WRAPPED ]]; then
       warn "[$name] has no 'wrapped =' line, so nothing starts it sandboxed."
-      warn "        set  exec = <dir>/.ai-real-<x>  +  wrapped = <dir>/<x>  (or: remove + add)"
+      warn "        set  exec = <dir>/$P_REAL_PREFIX<x>  +  wrapped = <dir>/<x>  (or: remove + add)"
       continue
     fi
     if (( ${#T_DESKTOP[@]} )); then
@@ -353,8 +351,8 @@ cmd_sync() {
 cmd_list() {
   # first use after a root install: create your config from the defaults
   if (( EUID != 0 )) && runner >/dev/null; then ensure_conf "$CONF" "$(installed_lib)"; fi
-  [[ -f $TOOLS ]] || { echo "no tools yet ($TOOLS): ai-sandbox-admin add"; return 0; }
-  echo "Config:  $(_show "$TOOLS")   (also policy.conf, secrets.conf there)"
+  [[ -f $TOOLS ]] || { echo "no tools yet ($TOOLS): $P_ADMIN add"; return 0; }
+  echo "Config:  $(_show "$TOOLS")   (also $P_POLICY_FILE, $P_SECRETS_CONF there)"
   echo
   list_tools "$TOOLS"
   # offer to fix what can be fixed (as your user, once installed)
@@ -371,7 +369,7 @@ cmd_list() {
 cmd_check() {
   local run
   run=$(runner) || die "not installed yet: run  bash install.sh  in the source folder"
-  AI_SANDBOX_BIN=$run exec bash "$(installed_lib)/check.sh"
+  AI_SANDBOX_BIN=$run exec bash "$(installed_lib)/$P_CHECK_SCRIPT"
 }
 
 cmd_reset() {
@@ -409,26 +407,35 @@ remove_hook() {
 # sets BIN LIBDIR RCS for the current mode
 pick_mode() {
   if (( EUID == 0 )); then
-    BIN=$SYS_BIN LIBDIR=$SYS_LIB RCS=(/etc/zsh/zshrc /etc/bash.bashrc)
+    BIN=$SYS_BIN LIBDIR=$SYS_LIB; read -ra RCS <<<"$P_SYSTEM_RC"
   else
-    BIN=$USR_BIN LIBDIR=$USR_LIB RCS=("$HOME/.zshrc" "$HOME/.bashrc")
+    BIN=$USR_BIN LIBDIR=$USR_LIB; read -ra RCS <<<"$P_USER_RC"
   fi
 }
 
 # Only from the SOURCE folder: install.sh runs `ai-sandbox-admin.sh install`.
 # The installed copy can't install itself (it has nothing newer to copy).
+# install_script SRC DST VAR VALUE  ->  install SRC as DST (755) with its
+# empty  VAR=""  line set to VALUE (where it finds the installed files)
+install_script() {
+  local src=$1 dst=$2 var=$3 val=$4
+  [[ $val != *"'"* && $val != *"|"* && $val != *$'\n'* ]] || die "refusing path with ' | or a newline: $val"
+  grep -q "^$var=\"\"" "$src" || die "$src has no '$var=\"\"' line to fill in"
+  act_write "$dst" 755 < <(sed "s|^$var=\"\"|$var='$val'|" "$src")
+}
+
 cmd_install() {
-  [[ -f $SRC/ai-sandbox.sh ]] || die "install from the source folder:  bash install.sh"
-  command -v bwrap >/dev/null || die "install bubblewrap first (as root: apt install bubblewrap)"
+  [[ -f $SRC/$P_SRC_LAUNCHER ]] || die "install from the source folder:  bash install.sh"
+  command -v "$P_BWRAP" >/dev/null || die "install bubblewrap first (as root: apt install bubblewrap)"
   local f rc
   pick_mode
 
   if (( EUID == 0 )); then
-    echo "System install: programs root-owned in /usr/local (preferred)."
+    echo "System install: programs root-owned in $SYS_BIN (preferred)."
     if [[ -n ${SUDO_USER:-} ]]; then warn "sudo works, but a real root login (su -) is preferred"; fi
   else
-    [[ ! -x $SYS_BIN/ai-sandbox ]] || die "root already installed it system-wide; just run: ai-sandbox-admin list"
-    warn "user install into ~/.local. It works, but a ROOT install is preferred"
+    [[ ! -x $SYS_BIN/$P_NAME ]] || die "root already installed it system-wide; just run: $P_ADMIN list"
+    warn "user install into $(_show "$USR_BIN"). It works, but a ROOT install is preferred"
     warn "(su -, then bash install.sh): the programs are then root-owned and"
     warn "nothing running as you can modify them."
   fi
@@ -437,45 +444,54 @@ cmd_install() {
   # stops anywhere, `<state>/ai-sandbox-undo all` reverses what it did. It
   # stays there after an uninstall too (and does the final `purge`).
   _act_init
-  install -m 755 "$SRC/undo.sh" "$(act_state_dir)/ai-sandbox-undo"
-  echo "undo:       $(act_state_dir)/ai-sandbox-undo all    (reverses this install, even if it stops half-way)"
+  act_keep_undo "$SRC/$P_SRC_UNDO" "$SRC"
+  echo "undo:       $(act_state_dir)/$P_UNDO all    (reverses this install, even if it stops half-way)"
 
   act_mkdir "$BIN" 755
   act_mkdir "$LIBDIR" 755
-  act_install "$SRC/ai-sandbox.sh"       "$BIN/ai-sandbox"       755
-  act_install "$SRC/ai-sandbox-admin.sh" "$BIN/ai-sandbox-admin" 755
-  act_install "$SRC/undo.sh"             "$BIN/ai-sandbox-undo"  755
-  for f in lib.sh secrets.list check.sh shell-hook.sh tools.conf policy.conf; do
-    act_install "$SRC/$f" "$LIBDIR/$f" 644        # tools/policy.conf = defaults for new users
+  install_script "$SRC/$P_SRC_LAUNCHER" "$BIN/$P_NAME"  LIB_DIR "$LIBDIR"
+  install_script "$SRC/$P_SRC_ADMIN"    "$BIN/$P_ADMIN" LIB_DIR "$LIBDIR"
+  install_script "$SRC/$P_SRC_UNDO"     "$BIN/$P_UNDO"  LIB_DIR "$LIBDIR"
+  local -a files
+  read -ra files <<<"$P_INSTALL_FILES"
+  for f in "${files[@]}"; do
+    if [[ $f == "$P_HOOK_SCRIPT" ]]; then   # the hook calls the installed admin by its full path
+      act_write "$LIBDIR/$f" 644 < <(sed "s|^ADMIN=\"\"|ADMIN='$BIN/$P_ADMIN'|" "$SRC/$f")
+    else
+      act_install "$SRC/$f" "$LIBDIR/$f" 644      # tools/policy.conf = defaults for new users
+    fi
   done
-  echo "programs:   $BIN/ai-sandbox, $BIN/ai-sandbox-admin, $BIN/ai-sandbox-undo, $LIBDIR/"
+  echo "programs:   $BIN/$P_NAME, $BIN/$P_ADMIN, $BIN/$P_UNDO, $LIBDIR/"
   if (( EUID == 0 )); then      # the admin's own secrets rules (each user's: see sync)
     act_mkdir "$(dirname "$SECRETS_CONF")" 755
     ensure_secrets_conf "$SECRETS_CONF" etc 644
-    echo "secrets:    $LIBDIR/secrets.list (built-in), $SECRETS_CONF (yours)"
+    echo "secrets:    $LIBDIR/$P_SECRETS_LIST (built-in), $SECRETS_CONF (yours)"
   fi
 
   # aisup (optional)
-  if [[ -f /usr/include/seccomp.h ]] && command -v cc >/dev/null; then
+  if [[ -f $P_SECCOMP_HEADER ]] && command -v "$P_CC" >/dev/null; then
     # built next to its place, as a logged temp file: a stop leaves nothing unknown
-    local b=$LIBDIR/.aisup-build.ai-sandbox-tmp
+    local b=$LIBDIR/.$P_SUPERVISOR-build$P_TMP_SUFFIX
+    local -a cflags libs
+    read -ra cflags <<<"$P_CC_FLAGS"; read -ra libs <<<"$P_CC_LIBS"
     [[ -e $b ]] || _act_log tmp "$b"
-    if cc -O2 -Wall -o "$b" "$SRC/aisup.c" -lseccomp && act_install "$b" "$LIBDIR/aisup" 755; then
-      echo "built:      $LIBDIR/aisup"
+    if "$P_CC" "${cflags[@]}" -o "$b" "$SRC/$P_SRC_SUPERVISOR" "${libs[@]}" \
+       && act_install "$b" "$LIBDIR/$P_SUPERVISOR" 755; then
+      echo "built:      $LIBDIR/$P_SUPERVISOR"
     else
-      warn "aisup build failed — tools with aisup=yes will refuse to start"
+      warn "$P_SUPERVISOR build failed — tools with aisup=yes will refuse to start"
     fi
     rm -f "$b"
   else
-    warn "aisup not built (apt install libseccomp-dev gcc, then install again) — tools with aisup=yes will refuse to start"
+    warn "$P_SUPERVISOR not built (apt install libseccomp-dev gcc, then install again) — tools with aisup=yes will refuse to start"
   fi
 
-  for rc in "${RCS[@]}"; do add_hook "$rc" "$LIBDIR/shell-hook.sh"; done
+  for rc in "${RCS[@]}"; do add_hook "$rc" "$LIBDIR/$P_HOOK_SCRIPT"; done
 
   echo
   if (( EUID == 0 )); then
-    echo "Done. Each user now runs once, as themselves:   ai-sandbox-admin list"
-    echo "(that creates ~/.config/ai-sandbox/ and wraps their tools)."
+    echo "Done. Each user now runs once, as themselves:   $P_ADMIN list"
+    echo "(that creates $(tildify "$CONF")/ and wraps their tools)."
   else
     cmd_sync
     echo "Done."
@@ -486,21 +502,21 @@ cmd_uninstall() {
   local rc
   pick_mode
   if (( EUID == 0 )); then
-    echo "Removing the system install. Users should first run:  ai-sandbox-admin remove --all"
-    echo "(otherwise their wrapped tools point to a missing ai-sandbox and won't start)."
+    echo "Removing the system install. Users should first run:  $P_ADMIN remove --all"
+    echo "(otherwise their wrapped tools point to a missing $P_NAME and won't start)."
     ask_yn "Continue?" n || return 0
   else
-    [[ -x $USR_BIN/ai-sandbox ]] || [[ ! -x $SYS_BIN/ai-sandbox ]] \
-      || die "this is a system install: root removes it. To stop using it yourself: ai-sandbox-admin remove --all"
+    [[ -x $USR_BIN/$P_NAME ]] || [[ ! -x $SYS_BIN/$P_NAME ]] \
+      || die "this is a system install: root removes it. To stop using it yourself: $P_ADMIN remove --all"
     for_wrapped unwrap_original
     legacy_cleanup
-    act_rm "$DATA/ai-sandbox"
+    act_rm "$P_LEGACY_DATA"
   fi
 
   for rc in "${RCS[@]}"; do remove_hook "$rc"; done
   act_rm "$LIBDIR"
-  act_rm "$BIN/ai-sandbox"
-  act_rm "$BIN/ai-sandbox-undo"
+  act_rm "$BIN/$P_NAME"
+  act_rm "$BIN/$P_UNDO"
   if (( EUID == 0 )) && [[ -f $SECRETS_CONF ]]; then   # only if you never edited it
     if cmp -s "$SECRETS_CONF" <(secrets_conf_template etc); then
       act_rm "$(dirname "$SECRETS_CONF")"
@@ -510,9 +526,9 @@ cmd_uninstall() {
   if (( EUID != 0 )); then
     if ask_yn "Also delete your config in $CONF?" n; then act_rm "$CONF"; else echo "kept:       $CONF"; fi
   fi
-  act_rm "$BIN/ai-sandbox-admin"
-  echo "Uninstalled. The tools' own data (~/.claude, ~/.config/Cursor, ...) is untouched."
-  echo "Changed your mind?  $(act_state_dir)/ai-sandbox-undo last"
+  act_rm "$BIN/$P_ADMIN"
+  echo "Uninstalled. The tools' own data (their folders in your home) is untouched."
+  echo "Changed your mind?  $(act_state_dir)/$P_UNDO last"
 }
 
 # -----------------------------------------------------------------------------
@@ -523,22 +539,25 @@ cmd_uninstall() {
 # and let you pick exactly what it may see.
 # -----------------------------------------------------------------------------
 name_aliases() {   # name_aliases QUERY NAME -> extra names known to be used (or '-')
-  case "$1 $2" in
-    *code*|*vscode*) echo "vscode Code" ;;
-    *copilot*)       echo "copilot" ;;
-    *cursor*)        echo "cursor" ;;
-    *)               echo "-" ;;
-  esac
+  local r                                   # paths.conf: aliases = GLOB=NAME,NAME ...
+  local -a rules
+  read -ra rules <<<"$P_ALIASES"            # (read does not expand the globs)
+  for r in "${rules[@]}"; do
+    # shellcheck disable=SC2053             # the glob is meant to match
+    if [[ "$1 $2" == ${r%%=*} ]]; then printf '%s\n' "${r#*=}" | tr , ' '; return 0; fi
+  done
+  echo "-"
 }
 
 # home_candidates NAME...  ->  paths (one per line) in the usual config/state
 # places whose name contains one of NAMEs (case-insensitive)
 home_candidates() {
   local n
+  local -a scan
+  read -ra scan <<<"$P_HOME_SCAN"
   for n in "$@"; do
     [[ -n $n ]] || continue
-    find "$HOME" "$HOME/.config" "$HOME/.local/share" "$HOME/.local/state" "$HOME/.cache" \
-         -mindepth 1 -maxdepth 1 -iname "*$n*" ! -iname 'ai-sandbox*' 2>/dev/null
+    find "${scan[@]}" -mindepth 1 -maxdepth 1 -iname "*$n*" ! -iname "$P_NAME*" 2>/dev/null
   done | sort -u
 }
 
@@ -576,10 +595,10 @@ rate_path() {
     if [[ $base == "$n" ]]; then exact=yes; fi
   done
   case $(dirname "$p") in
-    "$HOME/.cache")       loc=cache ;;
-    "$HOME/.local/state") loc=state ;;
-    "$HOME/.local/share") loc=share ;;
-    "$HOME/.config")      loc=config ;;
+    "$P_XDG_CACHE")       loc=cache ;;
+    "$P_XDG_STATE")       loc=state ;;
+    "$P_XDG_DATA")        loc=share ;;
+    "$P_XDG_CONFIG")      loc=config ;;
     *)                    loc=home ;;
   esac
 
@@ -723,9 +742,9 @@ cmd_add() {
     exe=$(expand_home "$exe")
     [[ -f $exe && -x $exe ]] || die "'$exe' is not an executable file"
     [[ $exe != *"'"* ]] || die "'$exe': paths with a quote are not supported"
-    ! is_wrapper "$exe" || die "'$exe' is already an ai-sandbox wrapper"
+    ! is_wrapper "$exe" || die "'$exe' is already a $P_NAME wrapper"
     r=$(readlink -f "$exe")
-    ! is_wrapper "$r" || die "'$exe' leads to $r, which is already an ai-sandbox wrapper"
+    ! is_wrapper "$r" || die "'$exe' leads to $r, which is already a $P_NAME wrapper"
     dup=-1
     for j in "${!reals[@]}"; do if [[ ${reals[j]} == "$r" ]]; then dup=$j; fi; done
     if (( dup < 0 )); then exes+=("$exe"); reals+=("$r"); continue; fi
@@ -745,8 +764,9 @@ cmd_add() {
   # --- 2. name + type + project ---------------------------------------------
   local def name type guess=cli proj_def=cwd project
   def=$(basename "$exe" | tr 'A-Z' 'a-z' | sed 's/\.appimage$//; s/[^a-z0-9_-]/-/g')
-  name=$(ask "Profile name (its [section] in tools.conf)" "$def")
-  [[ $name =~ ^[A-Za-z0-9_-]+$ && $name != shell && $name != secrets ]] || die "bad name '$name' (shell and secrets are reserved)"
+  name=$(ask "Profile name (its [section] in $P_TOOLS_FILE)" "$def")
+  [[ $name =~ ^[A-Za-z0-9_-]+$ && $name != "$P_TEST_PROFILE" && $name != secrets ]] \
+    || die "bad name '$name' ($P_TEST_PROFILE and secrets are reserved)"
   if conf_tools "$TOOLS" | grep -qx -- "$name"; then die "'$name' already exists (remove it first)"; fi
 
   if (( ${#apps[@]} )) || [[ $electron == yes ]]; then guess=gui; fi
@@ -763,22 +783,22 @@ cmd_add() {
   local -a pres=()
   echo
   if (( ${#exes[@]} == 1 )); then
-    echo "$exe will become a small wrapper that runs:  ai-sandbox run $name ..."
+    echo "$exe will become a small wrapper that runs:  $P_NAME run $name ..."
     echo "and the real program is moved next to it under a prefix."
   else
-    echo "These ${#exes[@]} programs will become small wrappers that run:  ai-sandbox run $name ..."
+    echo "These ${#exes[@]} programs will become small wrappers that run:  $P_NAME run $name ..."
     printf '  %s\n' "${exes[@]}"
     echo "and each real program is moved next to its wrapper under a prefix."
   fi
-  prefix=$(ask "Prefix for the real program" ".ai-real-")
+  prefix=$(ask "Prefix for the real program" "$P_REAL_PREFIX")
   [[ $prefix =~ ^[A-Za-z0-9._-]+$ ]] || die "bad prefix '$prefix'"
   for x in "${exes[@]}"; do
     d=$(dirname "$x")
     pres+=("$d/$prefix$(basename "$x")")
     [[ ! -e ${pres[-1]} && ! -L ${pres[-1]} ]] || die "${pres[-1]} already exists"
     if [[ ! -w $d ]]; then
-      echo "Note: $d is not writable by you: the rename will use sudo."
-      command -v sudo >/dev/null || die "sudo is not installed; ask root to make $d writable or run this as a user who can"
+      echo "Note: $d is not writable by you: the rename will use $P_SUDO."
+      command -v "$P_SUDO" >/dev/null || die "$P_SUDO is not installed; ask root to make $d writable or run this as a user who can"
     fi
   done
   for i in "${!exes[@]}"; do echo "  ${exes[i]}  ->  ${pres[i]}"; done
@@ -831,7 +851,7 @@ cmd_add() {
   # other sandboxed tools it starts (vscode -> copilot, a CLI -> a GUI app):
   # they run inside its sandbox, which then also gets their files
   local runs="-" others b ok
-  others=$(conf_tools "$TOOLS" | grep -vx -e "$name" -e shell | tr '\n' ' ') || true
+  others=$(conf_tools "$TOOLS" | grep -vx -e "$name" -e "$P_TEST_PROFILE" | tr '\n' ' ') || true
   if [[ -n ${others// /} ]]; then
     echo "Your other sandboxed tools: $others"
     while :; do
@@ -856,7 +876,7 @@ cmd_add() {
   local section
   section=$(
     printf '\n[%s]\n' "$name"
-    printf '# added by ai-sandbox-admin on %s\n' "$(date +%F)"
+    printf '# added by %s on %s\n' "$P_ADMIN" "$(date +%F)"
     for i in "${!exes[@]}"; do
       if (( i == 1 )); then printf '# more programs of this tool (exec/wrapped pairs, in order)\n'; fi
       printf 'exec = %s\n'    "$(tildify "${pres[i]}")"   # the real program, renamed
@@ -889,8 +909,8 @@ cmd_add() {
   local need_sudo=no
   for x in "${exes[@]}"; do if [[ ! -w $(dirname "$x") ]]; then need_sudo=yes; fi; done
   if [[ $need_sudo == yes ]]; then
-    echo "sudo is needed to move the program(s):"
-    sudo_first || { echo "no sudo — nothing saved, nothing moved"; return 1; }
+    echo "$P_SUDO is needed to move the program(s):"
+    sudo_first || { echo "no $P_SUDO — nothing saved, nothing moved"; return 1; }
   fi
   act_write "$TOOLS" keep < <(cat "$TOOLS"; printf '%s\n' "$section")
   for i in "${!exes[@]}"; do
@@ -902,7 +922,7 @@ cmd_add() {
   for x in "${exes[@]}"; do is_wrapper "$x" || bad+=("$x"); done
   if (( ${#bad[@]} )); then
     warn "[$name] saved in $TOOLS, but NOT wrapped yet: ${bad[*]} still run(s) UNSANDBOXED"
-    warn "        finish it with:  ai-sandbox-admin list     (or undo: ai-sandbox-admin remove $name)"
+    warn "        finish it with:  $P_ADMIN list     (or undo: $P_ADMIN remove $name)"
     return 1
   fi
   echo "Done. ${exes[*]} now start(s) sandboxed, from anywhere."
@@ -924,7 +944,7 @@ cmd_remove() {
     t ~ /^\[.*\]$/ { skip = (t == sec) }
     !skip
   ' "$TOOLS")
-  echo "removed [$name] (undo: ai-sandbox-undo last)"
+  echo "removed [$name] (undo: $P_UNDO last)"
   echo "Its data is untouched; '$name' now runs unsandboxed again."
 }
 
@@ -983,7 +1003,7 @@ sec_show() {     # the section's settings, without comments and blank lines
 
 update_tool() {
   local name=$1 s e l x p ans key tmp
-  conf_tools "$TOOLS" | grep -qx -- "$name" || die "'$name' is not configured (add it with: ai-sandbox-admin add)"
+  conf_tools "$TOOLS" | grep -qx -- "$name" || die "'$name' is not configured (add it with: $P_ADMIN add)"
   read -r s e < <(sec_bounds "$TOOLS" "$name")
   local -a SEC=() before=() idx=() items=()
   mapfile -t SEC < <(sed -n "$((s + 1)),${e}p" "$TOOLS")
@@ -1060,7 +1080,7 @@ update_tool() {
       6) if ask_yn "Ask before it runs unknown programs (aisup)?" "$([[ $(sec_all aisup) == yes ]] && echo y || echo n)"
          then sec_set aisup yes; else sec_set aisup no; fi ;;
       7) local others ok=yes b
-         others=$(conf_tools "$TOOLS" | grep -vx -e "$name" -e shell | tr '\n' ' ') || true
+         others=$(conf_tools "$TOOLS" | grep -vx -e "$name" -e "$P_TEST_PROFILE" | tr '\n' ' ') || true
          if [[ -z ${others// /} ]]; then echo "  you have no other sandboxed tools"; continue; fi
          echo "Your other sandboxed tools: $others"
          x=$(ask "Tools it may run, with their files ('-' = none)" "$(sec_all runs || echo -)")
@@ -1083,7 +1103,7 @@ update_tool() {
          if ! ask_yn "Save this to $(_show "$TOOLS")?" y; then rm -f "$tmp"; continue; fi
          act_write "$TOOLS" keep < "$tmp" || { rm -f "$tmp"; die "could not write $TOOLS"; }
          rm -f "$tmp"
-         echo "saved [$name] (undo: ai-sandbox-undo last). It applies from the next start of '$name'."
+         echo "saved [$name] (undo: $P_UNDO last). It applies from the next start of '$name'."
          return 0 ;;
       *) echo "nothing saved"; return 0 ;;
     esac
@@ -1109,7 +1129,7 @@ update_secrets() {
   mapfile -t LINES < "$file"
   before=("${LINES[@]}")
   SECRETS=()
-  secrets_parse "$lib/secrets.list" deny || die "fix $lib/secrets.list first"
+  secrets_parse "$lib/$P_SECRETS_LIST" deny || die "fix $lib/$P_SECRETS_LIST first"
   for p in "${SECRETS[@]}"; do builtin+=("$(_show "$p")"); done
 
   while :; do
@@ -1119,7 +1139,7 @@ update_secrets() {
       [[ -z $l ]] || { rules+=("$l"); ri+=("$i"); }
     done
     echo
-    echo "$(_show "$file")  (${#builtin[@]} built-in entries in $(_show "$lib/secrets.list"))"
+    echo "$(_show "$file")  (${#builtin[@]} built-in entries in $(_show "$lib/$P_SECRETS_LIST"))"
     if (( ${#rules[@]} )); then printf '    %s\n' "${rules[@]}"; else echo "    (no rules of your own yet)"; fi
     echo
     items=("hide a path from every tool (deny)")
@@ -1163,9 +1183,9 @@ update_secrets() {
          act_write "$file" "$mode" < "$tmp" || { rm -f "$tmp"; die "could not write $file"; }
          rm -f "$tmp"
          if ( secrets_load "$lib" ) >/dev/null; then
-           echo "saved (undo: ai-sandbox-undo last). It applies from the next start of each tool."
+           echo "saved (undo: $P_UNDO last). It applies from the next start of each tool."
          else
-           warn "saved, but the secrets rules don't load now, so NO tool starts. Undo: ai-sandbox-undo last"
+           warn "saved, but the secrets rules don't load now, so NO tool starts. Undo: $P_UNDO last"
          fi
          return 0 ;;
       *) echo "nothing saved"; return 0 ;;
@@ -1176,12 +1196,12 @@ update_secrets() {
 cmd_update() {
   local name=${1:-}
   if [[ $name == secrets ]]; then update_secrets; return; fi
-  (( EUID != 0 )) || die "as root only:  ai-sandbox-admin update secrets   ($SECRETS_CONF). Tools are per user: run update as the user."
+  (( EUID != 0 )) || die "as root only:  $P_ADMIN update secrets   ($SECRETS_CONF). Tools are per user: run update as the user."
   runner >/dev/null || die "not installed yet: run  bash install.sh  in the source folder (as root preferred)"
   ensure_conf "$CONF" "$(installed_lib)"
   if [[ -z $name ]]; then
     local -a names=()
-    mapfile -t names < <(conf_tools "$TOOLS" | grep -vx shell || true)
+    mapfile -t names < <(conf_tools "$TOOLS" | grep -vxF "$P_TEST_PROFILE" || true)
     echo "What do you want to change?"
     choose "Pick one: " "${names[@]}" "secrets rules (paths no tool may ever see)" "cancel"
     if   (( CHOICE_I <  ${#names[@]} )); then name=${names[CHOICE_I]}
@@ -1192,7 +1212,7 @@ cmd_update() {
 }
 
 # -----------------------------------------------------------------------------
-act_begin "ai-sandbox-admin $*"
+act_begin "$P_ADMIN $*"
 case "${1:-}" in
   install)   cmd_install ;;   # internal: what install.sh runs (source folder only)
   uninstall) cmd_uninstall ;;
@@ -1206,9 +1226,9 @@ case "${1:-}" in
   # --- DEPRECATED: still work, will be removed in a future version ---
   # (`reset` is named in the comment of wrappers made so far; keep it until
   #  those are gone or the wrapper text is changed)
-  sync)      deprecated sync "ai-sandbox-admin list"; cmd_sync ;;
-  reset)     deprecated reset "ai-sandbox-admin remove --all"; cmd_reset ;;
-  search)    deprecated search "ai-sandbox-admin add (it searches first)"; shift; cmd_search "${1:-}" ;;
+  sync)      deprecated sync "$P_ADMIN list"; cmd_sync ;;
+  reset)     deprecated reset "$P_ADMIN remove --all"; cmd_reset ;;
+  search)    deprecated search "$P_ADMIN add (it searches first)"; shift; cmd_search "${1:-}" ;;
   # ------------------------------------------------------------------
   *) awk 'NR > 2 && /^# =+$/ { exit } NR > 2' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

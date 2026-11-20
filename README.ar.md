@@ -53,6 +53,7 @@ ai-sandbox <tool> [args]        reads ~/.config/ai-sandbox/tools.conf
 | `ai-sandbox-admin.sh` | `/usr/local/bin/ai-sandbox-admin` | `~/.local/bin/ai-sandbox-admin` | التثبيت، وإدارة أدواتك. |
 | `undo.sh` | `/usr/local/bin/ai-sandbox-undo` (ونسخة في `/var/lib/ai-sandbox/`) | `~/.local/bin/ai-sandbox-undo` (ونسخة في `~/.local/state/ai-sandbox/`) | يعكس التغييرات المسجلة. قائم بذاته. |
 | `lib.sh` و `check.sh` و `shell-hook.sh` | `/usr/local/lib/ai-sandbox/` | `~/.local/lib/ai-sandbox/` | محلل الإعدادات، واختبارات الجدران، وخطّاف إعادة التغليف بعد التحديث. |
+| `paths.conf` | `/usr/local/lib/ai-sandbox/` | `~/.local/lib/ai-sandbox/` | **كل الأسماء والمجلدات وأسماء الملفات والبرامج التي تستخدمها السكربتات** (مجلدات التثبيت، ومواقع الحالة والإعدادات، والبادئة `.ai-real-`، و `bwrap`/`zenity`/`cc`، وتركيبات النظام للقراءة فقط، ومجلدات البحث...). لا يحتوي الكود على أي منها. يفشل بشكل مغلق: مفتاح مفقود أو سطر غير مفهوم يوقف كل البرامج. غيّر الأسماء *قبل* التثبيت. يكتب المثبّت مجلد المكتبة في السكربتات المثبّتة (`LIB_DIR=`) ومسار أداة الإدارة في خطّاف الصدفة (`ADMIN=`). |
 | `aisup.c` | `/usr/local/lib/ai-sandbox/aisup` | `~/.local/lib/ai-sandbox/aisup` | مشرف تنفيذ `seccomp`. يُبنى إذا توفر `libseccomp-dev` و `cc`. |
 | `tools.conf` و `policy.conf` | `/usr/local/lib/ai-sandbox/` | `~/.local/lib/ai-sandbox/` | **الافتراضيات**، تُنسخ إلى إعدادات كل مستخدم عند أول استخدام. |
 | `install.sh` / `uninstall.sh` | — | — | `install.sh` يثبّت (انظر أعلاه؛ يشغّل نسخة المصدر من `ai-sandbox-admin`). `uninstall.sh` اختصار لـ `ai-sandbox-admin uninstall`. |

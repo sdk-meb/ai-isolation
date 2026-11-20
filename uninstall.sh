@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # uninstall.sh — shortcut for:  ai-sandbox-admin uninstall
 #   as root: removes the system install   as a user: removes your user install
-# Tools' own data (~/.claude, ~/.config/Cursor, ...) is never touched.
-for a in /usr/local/bin/ai-sandbox-admin "$HOME/.local/bin/ai-sandbox-admin" \
-         "$(dirname "$(readlink -f "$0")")/ai-sandbox-admin.sh"; do
+# The tools' own data (their folders in your home) is never touched.
+HERE="$(dirname "$(readlink -f "$0")")"
+source "$HERE/lib.sh"                    # paths.conf: where the admin is installed
+for a in "$P_SYSTEM_BIN/$P_ADMIN" "$P_USER_BIN/$P_ADMIN" "$HERE/$P_SRC_ADMIN"; do
   [[ -f $a ]] && exec bash "$a" uninstall
 done
-echo "ai-sandbox-admin not found" >&2; exit 1
+echo "$P_ADMIN not found" >&2; exit 1

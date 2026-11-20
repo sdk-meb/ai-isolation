@@ -29,16 +29,16 @@ set -euo pipefail
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 HERE="$(dirname "$SELF")"
-case $HERE in
-  /usr/local/bin)     LIB=/usr/local/lib/ai-sandbox ;;      # root install
-  "$HOME/.local/bin") LIB=$HOME/.local/lib/ai-sandbox ;;    # user install
-  *)                  LIB=$HERE ;;                          # source folder (testing)
-esac
+LIB_DIR=""      # written by install: the installed lib folder (empty = source folder)
+LIB=${LIB_DIR:-$HERE}
 # shellcheck source=lib.sh
-source "$LIB/lib.sh"
+source "$LIB/lib.sh"      # also loads paths.conf: every name and folder (P_*)
 CONF_HINTS=0   # "shared with [x]" hints: add/sync show them, not every start
 
-CONF="${XDG_CONFIG_HOME:-$HOME/.config}/ai-sandbox"
+CONF=$P_USER_CONF
+TOOLS=$CONF/$P_TOOLS_FILE
+POLICY=$CONF/$P_POLICY_FILE
+read -ra INSIDE_PATH <<<"$P_INSIDE_PATH"
 
 # =============================================================================
 # 0. Already inside a sandbox? Then don't build another one.
@@ -53,7 +53,7 @@ CONF="${XDG_CONFIG_HOME:-$HOME/.config}/ai-sandbox"
 # on the host, so nobody can fake it there) AND pid 1 is bwrap. An env var
 # alone would not do: anything could set it on the host to skip the sandbox.
 inside_sandbox() {
-  [[ -d /run/.ai-sandbox && $(cat /proc/1/comm 2>/dev/null) == bwrap ]]
+  [[ -d $P_INSIDE_MARKER && $(cat /proc/1/comm 2>/dev/null) == "$(basename "$P_BWRAP")" ]]
 }
 # real_of_wrapper FILE NAME  ->  the "Real program:" line of FILE, if FILE is
 # a wrapper that runs NAME
@@ -66,17 +66,18 @@ real_of_wrapper() {
 }
 run_nested() {   # run_nested [--via ORIG] <tool> [args...]
   local via="" name w real="" d
-  if [[ ${1:-} == --via ]]; then via=${2:-}; shift 2 || die "usage: ai-sandbox [--via ORIG] <tool> [args...]"; fi
+  if [[ ${1:-} == --via ]]; then via=${2:-}; shift 2 || die "usage: $P_NAME [--via ORIG] <tool> [args...]"; fi
   name=${1:-}
-  [[ $name =~ ^[A-Za-z0-9_-]+$ ]] || die "usage: ai-sandbox <tool> [args...]"
+  [[ $name =~ ^[A-Za-z0-9_-]+$ ]] || die "usage: $P_NAME <tool> [args...]"
   shift
   local outer=${AI_SANDBOX:-another tool}
-  [[ $name != shell ]] || die "already inside the sandbox of [$outer]"
+  [[ $name != "$P_TEST_PROFILE" ]] || die "already inside the sandbox of [$outer]"
   # the wrapper that called us: --via names it; else look for it on PATH
   local -a cands=()
   if [[ -n $via ]]; then cands=("$via"); else
-    IFS=: read -r -a dirs <<<"${PATH:-/usr/local/bin:/usr/bin:/bin}"
-    for d in "${dirs[@]}" /usr/local/bin /usr/bin; do cands+=("$d/$name"); done
+    local -a dirs=("${INSIDE_PATH[@]}")
+    if [[ -n ${PATH:-} ]]; then IFS=: read -r -a dirs <<<"$PATH"; fi
+    for d in "${dirs[@]}" "${INSIDE_PATH[@]}"; do cands+=("$d/$name"); done
   fi
   for w in "${cands[@]}"; do
     if real=$(real_of_wrapper "$w" "$name") && [[ -n $real ]]; then break; fi
@@ -85,7 +86,7 @@ run_nested() {   # run_nested [--via ORIG] <tool> [args...]
   [[ -n $real ]] || die "[$name] is not available inside the sandbox of [$outer] (its wrapper isn't visible here)"
   [[ -f $real && -x $real ]] && ! is_wrapper "$real" \
     || die "[$name] is not available inside the sandbox of [$outer] (real program $real isn't visible here)"
-  if [[ ${AI_DEBUG:-0} == 1 ]]; then echo "ai-sandbox: inside [$outer], running $real directly" >&2; fi
+  if [[ ${AI_DEBUG:-0} == 1 ]]; then echo "$P_NAME: inside [$outer], running $real directly" >&2; fi
   exec "$real" "$@"
 }
 # `ai-sandbox run <tool>` (what wrappers call) == `ai-sandbox <tool>`
@@ -93,24 +94,24 @@ if [[ ${1:-} == run ]]; then shift; fi
 # DEPRECATED: `ai-sandbox list` / `ai-sandbox check` still work, will be
 # removed in a future version: use `ai-sandbox-admin list|check`
 case ${1:-} in list|check)
-  echo "ai-sandbox: '$1' is deprecated and will be removed in a future version; use: ai-sandbox-admin $1" >&2
+  echo "$P_NAME: '$1' is deprecated and will be removed in a future version; use: $P_ADMIN $1" >&2
   ensure_conf "$CONF" "$LIB"
-  if [[ $1 == list ]]; then list_tools "$CONF/tools.conf"; exit 0; fi
-  AI_SANDBOX_BIN="$SELF" exec bash "$LIB/check.sh" ;;
+  if [[ $1 == list ]]; then list_tools "$TOOLS"; exit 0; fi
+  AI_SANDBOX_BIN="$SELF" exec bash "$LIB/$P_CHECK_SCRIPT" ;;
 esac
 [[ -n ${1:-} && ${1:-} != -h && ${1:-} != --help ]] \
-  || die "usage: ai-sandbox <tool> [args...]   (manage tools: ai-sandbox-admin)"
+  || die "usage: $P_NAME <tool> [args...]   (manage tools: $P_ADMIN)"
 if inside_sandbox; then run_nested "$@"; fi
 
 # Log what this run creates on the host (folders/files it binds), so
 # ai-sandbox-undo can remove them again. Nothing is logged if nothing is new.
-act_begin "ai-sandbox $*"
+act_begin "$P_NAME $*"
 
 # First use: copy the default config into the user's home.
 ensure_conf "$CONF" "$LIB"
 
 # The config must be yours and writable by nobody else.
-for f in "$CONF/tools.conf" "$CONF/policy.conf"; do
+for f in "$TOOLS" "$POLICY"; do
   read -r owner mode < <(stat -c '%u %a' "$f") || die "missing $f"
   (( owner == $(id -u) && (8#$mode & 8#022) == 0 )) \
     || die "$f must belong to you and not be group/world-writable (chmod 600 $f)"
@@ -121,25 +122,25 @@ done
 # 1. Load the tool's description
 # =============================================================================
 VIA=""
-if [[ ${1:-} == --via ]]; then VIA=${2:-}; shift 2 || die "usage: ai-sandbox [--via ORIG] <tool> [args...]"; fi
+if [[ ${1:-} == --via ]]; then VIA=${2:-}; shift 2 || die "usage: $P_NAME [--via ORIG] <tool> [args...]"; fi
 NAME="${1:-}"
-[[ $NAME =~ ^[A-Za-z0-9_-]+$ ]] || die "usage: ai-sandbox <tool> [args...]"
+[[ $NAME =~ ^[A-Za-z0-9_-]+$ ]] || die "usage: $P_NAME <tool> [args...]"
 shift
 
-if [[ $NAME == shell ]]; then
-  # built-in test profile: bash with only the common rules
-  conf_load /dev/null shell || true
-  T_EXEC=/bin/bash
+if [[ $NAME == "$P_TEST_PROFILE" ]]; then
+  # built-in test profile: a shell with only the common rules
+  conf_load /dev/null "$NAME" || true
+  T_EXEC=$P_INSIDE_SHELL
 else
-  conf_load "$CONF/tools.conf" "$NAME" \
-    || die "'$NAME' is not in $CONF/tools.conf (add it: ai-sandbox-admin add $NAME)"
+  conf_load "$TOOLS" "$NAME" \
+    || die "'$NAME' is not in $TOOLS (add it: $P_ADMIN add $NAME)"
 fi
 
 # a tool with several wrapped programs: run the one whose wrapper was called
 if [[ -n $VIA ]]; then
   i=-1
   for j in "${!T_WRAPS[@]}"; do if [[ ${T_WRAPS[j]} == "$VIA" ]]; then i=$j; fi; done
-  (( i >= 0 )) || die "[$NAME] '$VIA' is not one of its wrapped programs (see tools.conf)"
+  (( i >= 0 )) || die "[$NAME] '$VIA' is not one of its wrapped programs (see $P_TOOLS_FILE)"
   # exec-newest is about the main program only
   if (( i > 0 )); then T_EXEC=${T_EXECS[i]} T_WRAPPED=${T_WRAPS[i]} T_EXECNEWEST=""; fi
 fi
@@ -153,7 +154,7 @@ fi
 RUNS_GUI=0
 for b in "${T_RUNS[@]}"; do
   [[ $b != "$NAME" ]] || continue
-  if ! got=$(conf_load "$CONF/tools.conf" "$b" 2>/dev/null && {
+  if ! got=$(conf_load "$TOOLS" "$b" 2>/dev/null && {
         printf 'type\t%s\n' "$T_TYPE"
         for x in "${T_RW[@]}";        do printf 'rw\t%s\n' "$x"; done
         for x in "${T_RWFILE[@]}";    do printf 'rw-file\t%s\n' "$x"; done
@@ -161,7 +162,7 @@ for b in "${T_RUNS[@]}"; do
         for x in "${T_ENVSET[@]}";    do printf 'env-set\t%s\n' "$x"; done
         for x in "${T_ENVPASS[@]}";   do printf 'env-pass\t%s\n' "$x"; done
         for x in "${T_EXECALLOW[@]}"; do printf 'exec-allow\t%s\n' "$x"; done; }); then
-    warn "[$NAME] runs = $b: no [$b] in tools.conf — ignored"; continue
+    warn "[$NAME] runs = $b: no [$b] in $P_TOOLS_FILE — ignored"; continue
   fi
   while IFS=$'\t' read -r k v; do
     case $k in
@@ -177,7 +178,7 @@ for b in "${T_RUNS[@]}"; do
 done
 # exec-newest: run the newest version in a versions/ folder. Claude Code's
 # updater (and others like it) leaves a non-symlink launcher alone and only
-# drops new versions there, so the renamed .ai-real-<tool> link would go stale.
+# drops new versions there, so the renamed <prefix><tool> link would go stale.
 REAL=""
 if [[ -n $T_EXECNEWEST ]] && n=$(newest_of "$T_EXECNEWEST"); then
   REAL=$(readlink -f -- "$n")
@@ -185,15 +186,15 @@ fi
 if [[ -z $REAL ]]; then REAL=$(readlink -f -- "$T_EXEC" 2>/dev/null) || REAL=""; fi
 if [[ -z $REAL || ! -f $REAL || ! -x $REAL ]]; then
   if [[ -n $T_WRAPPED ]] && is_diverted "$T_WRAPPED"; then
-    die "[$NAME] program not found: $T_EXEC — its Debian package was probably removed; clean up with: ai-sandbox-admin remove $NAME"
+    die "[$NAME] program not found: $T_EXEC — its Debian package was probably removed; clean up with: $P_ADMIN remove $NAME"
   fi
   die "[$NAME] program not found: $T_EXEC"
 fi
 if is_wrapper "$REAL"; then
-  die "[$NAME] exec points at a sandbox wrapper (loop) — run: ai-sandbox-admin list"
+  die "[$NAME] exec points at a sandbox wrapper (loop) — run: $P_ADMIN list"
 fi
 
-BWRAP="$(command -v bwrap)" || die "bubblewrap is not installed"
+BWRAP="$(command -v "$P_BWRAP")" || die "bubblewrap ($P_BWRAP) is not installed"
 
 # Electron "node mode": an Electron app's own CLI script (e.g. /usr/bin/cursor,
 # which runs ELECTRON_RUN_AS_NODE=1 /usr/share/cursor/cursor cli.js "$@") calls
@@ -202,7 +203,7 @@ BWRAP="$(command -v bwrap)" || die "bubblewrap is not installed"
 NODE_MODE=0
 if [[ $T_TYPE == gui && -n ${ELECTRON_RUN_AS_NODE:-} ]]; then NODE_MODE=1; fi
 ME="${USER:-$(id -un)}"
-RT="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+RT=$P_XDG_RUNTIME
 
 # --- the project directory ---------------------------------------------------
 if [[ -n ${AI_PROJECT:-} ]]; then PROJECT=$AI_PROJECT
@@ -210,24 +211,24 @@ elif [[ $T_PROJECT == cwd ]];  then PROJECT=$PWD
 else PROJECT=$T_PROJECT
 fi
 PROJECT="$(readlink -f "$PROJECT")"
-case "$PROJECT" in
-  /|/home|/usr|/etc|/tmp|"$HOME")
-    die "refusing to expose '$PROJECT'; cd into a project directory first" ;;
-esac
+read -ra refuse <<<"$P_REFUSE_PROJECT"
+for d in "${refuse[@]}"; do
+  [[ $PROJECT != "$d" ]] || die "refusing to expose '$PROJECT'; cd into a project directory first"
+done
 START="$PROJECT"
 case "$PWD/" in "$PROJECT"/*) START="$PWD" ;; esac   # stay in a subdir if we are in one
 
 # --- never let a writable path expose the sandbox's own files ---------------
 # (otherwise the tool could rewrite its rules, wrappers or your shell rc)
-PROTECT=("$CONF" "$(act_state_dir)"
-         "$HOME/.local/lib/ai-sandbox" "$HOME/.local/bin/ai-sandbox"
-         "$HOME/.local/bin/ai-sandbox-admin" "$HOME/.zshrc" "$HOME/.bashrc")
+read -ra user_rc <<<"$P_USER_RC"
+PROTECT=("$CONF" "$(act_state_dir)" "$P_USER_LIB"
+         "$P_USER_BIN/$P_NAME" "$P_USER_BIN/$P_ADMIN" "$P_USER_BIN/$P_UNDO" "${user_rc[@]}")
 if [[ -n $T_WRAPPED ]]; then PROTECT+=("$T_WRAPPED"); fi   # the wrapper at the original path
 # every OTHER tool's wrapper too (rw = ~/.local/bin would let this tool
 # overwrite them); grep is enough here, the config is already validated
 while IFS= read -r w; do
   PROTECT+=("$(expand_home "$(trim "$w")")")
-done < <(sed -n 's/#.*//; s/^[[:space:]]*wrapped[[:space:]]*=//p' "$CONF/tools.conf")
+done < <(sed -n 's/#.*//; s/^[[:space:]]*wrapped[[:space:]]*=//p' "$TOOLS")
 exposes() {            # exposes PATH -> prints the protected path it contains
   local w=$1 p
   for p in "${PROTECT[@]}"; do
@@ -240,8 +241,8 @@ for w in "$PROJECT" "${T_RW[@]}" "${T_RWFILE[@]}"; do
 done
 
 # --- never expose well-known secrets, whatever tools.conf says ---------------
-# The list is <lib>/secrets.list (root-owned in a root install, never visible inside).
-secrets_load "$LIB"     # <lib>/secrets.list + /etc/ai-sandbox/secrets.conf, or die
+# The list is <lib>/<secrets-list> (root-owned in a root install, never visible inside).
+secrets_load "$LIB"     # built-in list + the admin's and your secrets.conf, or die
 for w in "$PROJECT" "${T_RW[@]}" "${T_RWFILE[@]}" "${T_RO[@]}"; do
   if s=$(touches_secret "$w"); then die "[$NAME] '$w' would expose $s inside the sandbox — refusing"; fi
 done
@@ -270,25 +271,22 @@ add --cap-drop ALL
 # seccomp blocks TIOCSTI instead and AI_NEW_SESSION=0 is safe.
 if [[ ${AI_NEW_SESSION:-1} == 1 ]]; then add --new-session; fi
 
-# Read-only operating system (Debian 12 = merged /usr).
-add --ro-bind /usr /usr
-add --symlink usr/bin /bin --symlink usr/sbin /sbin
-add --symlink usr/lib /lib --symlink usr/lib64 /lib64
-add --ro-bind /etc /etc
-add --ro-bind-try /run/systemd/resolve /run/systemd/resolve   # DNS
-add --ro-bind-try /run/NetworkManager /run/NetworkManager
+# Read-only operating system (paths.conf: host-ro, host-links, host-ro-try;
+# Debian 12 = merged /usr, so /bin etc. are links into it).
+read -ra list <<<"$P_HOST_RO";     for d in "${list[@]}"; do add --ro-bind "$d" "$d"; done
+read -ra list <<<"$P_HOST_LINKS";  for d in "${list[@]}"; do add --symlink "${d%%:*}" "${d#*:}"; done
+read -ra list <<<"$P_HOST_RO_TRY"; for d in "${list[@]}"; do add --ro-bind-try "$d" "$d"; done
 
 add --proc /proc --dev /dev --tmpfs /dev/shm --tmpfs /tmp
-# marker: "this is an ai-sandbox" (see section 0); a nested wrapper call then
+# marker: "this is a sandbox" (see section 0); a nested wrapper call then
 # runs the real program here instead of building a sandbox in the sandbox
-add --dir /run/.ai-sandbox
+add --dir "$P_INSIDE_MARKER"
 
 # Empty home: only what is bound below exists. Never visible: ~/.ssh,
 # ~/.gnupg, ~/.aws, browser profiles, shell history, other tools' tokens,
 # and the sandbox config itself.
 add --tmpfs "$HOME"
-add --ro-bind-try "$HOME/.gitconfig" "$HOME/.gitconfig"
-add --ro-bind-try "$HOME/.config/git" "$HOME/.config/git"
+read -ra list <<<"$P_HOME_RO_TRY"; for d in "${list[@]}"; do add --ro-bind-try "$d" "$d"; done
 
 add --bind "$PROJECT" "$PROJECT"
 add --chdir "$START"
@@ -296,13 +294,13 @@ add --chdir "$START"
 # Clean environment (no SSH_AUTH_SOCK, D-Bus address, random tokens...).
 add --clearenv
 add --setenv HOME "$HOME" --setenv USER "$ME" --setenv LOGNAME "$ME"
-add --setenv PATH "$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
-add --setenv SHELL /bin/bash
+add --setenv PATH "$(IFS=:; printf '%s' "${INSIDE_PATH[*]}")"
+add --setenv SHELL "$P_INSIDE_SHELL"
 add --setenv AI_SANDBOX "$NAME"                 # informational only, never trusted
-pass_env TERM COLORTERM LANG LANGUAGE LC_ALL EDITOR VISUAL
+read -ra list <<<"$P_PASS_ENV"; pass_env "${list[@]}"
 
 # =============================================================================
-# 3. Per-tool rules (from tools.conf)
+# 3. Per-tool rules (from the user's tools.conf)
 # =============================================================================
 for d in "${T_RO[@]}";     do add --ro-bind-try "$d" "$d"; done
 for d in "${T_RW[@]}";     do bind_dir "$d"; done
@@ -319,9 +317,9 @@ for f in "${T_RWFILE[@]}"; do bind_file "$f"; done
 other_programs() {   # -> "real|exec|wrapped|dir (\x1f-separated: a tab
                      # would merge empty fields in `read`)" per program
   local n j e r d
-  for n in $(conf_tools "$CONF/tools.conf"); do
+  for n in $(conf_tools "$TOOLS"); do
     [[ $n != "$NAME" ]] || continue
-    ( conf_load "$CONF/tools.conf" "$n" 2>/dev/null || exit 0
+    ( conf_load "$TOOLS" "$n" 2>/dev/null || exit 0
       for j in "${!T_EXECS[@]}"; do
         e=${T_EXECS[j]} r=""
         if (( j == 0 )) && [[ -n $T_EXECNEWEST ]] && r=$(newest_of "$T_EXECNEWEST"); then r=$(readlink -f -- "$r"); fi
@@ -429,16 +427,16 @@ if [[ $T_TYPE == gui || $RUNS_GUI == 1 ]]; then
   [[ -n ${WAYLAND_DISPLAY:-} ]] || die "[$NAME] is a gui tool and needs a Wayland session"
   # One shared runtime dir + /tmp per app, so a 2nd launch (e.g. the browser
   # login callback) finds the running window instead of fighting over locks.
-  SHARED="$RT/ai-sandbox/$NAME"
-  act_mkdir "$SHARED/run" 700; act_mkdir "$SHARED/tmp" 700; chmod 700 "$RT/ai-sandbox" "$SHARED"
+  SHARED="$P_RUNTIME_DIR/$NAME"
+  act_mkdir "$SHARED/run" 700; act_mkdir "$SHARED/tmp" 700; chmod 700 "$P_RUNTIME_DIR" "$SHARED"
   # a CLI that only RUNS a gui tool keeps its own fresh /tmp
   if [[ $T_TYPE == gui ]]; then add --bind "$SHARED/tmp" /tmp; fi
   add --bind "$SHARED/run" "$RT"
   # Wayland only. No X11 on purpose: any X client can read the keystrokes
   # and screen of every other X window.
   add --bind "$RT/$WAYLAND_DISPLAY" "$RT/$WAYLAND_DISPLAY"
-  add --dev-bind-try /dev/dri /dev/dri          # GPU
-  add --ro-bind /sys /sys                       # hardware detection (read-only)
+  read -ra list <<<"$P_GUI_DEV_TRY"; for d in "${list[@]}"; do add --dev-bind-try "$d" "$d"; done   # GPU
+  read -ra list <<<"$P_GUI_RO";      for d in "${list[@]}"; do add --ro-bind "$d" "$d"; done       # hardware detection
   add --setenv XDG_RUNTIME_DIR "$RT" --setenv WAYLAND_DISPLAY "$WAYLAND_DISPLAY"
   add --setenv XDG_SESSION_TYPE wayland
 fi
@@ -451,13 +449,14 @@ if [[ $NODE_MODE == 1 ]]; then
   # Its stdout/stderr/exit code go through fifos that ONLY this sh opens (by
   # path): bwrap itself never holds your terminal or pipe, so `cursor .`,
   # `$(cursor --version)` and `cursor . | cat` all return when cli.js ends.
-  ST=$(mktemp -d "$RT/ai-sandbox/.io.XXXXXX")
+  ST=$(mktemp -d "$P_RUNTIME_DIR/.io.XXXXXX")
   mkfifo -m 600 "$ST/out" "$ST/err" "$ST/rc"
-  add --bind "$ST" /run/ai-io
+  add --bind "$ST" "$P_INSIDE_IO"
   add --setenv ELECTRON_RUN_AS_NODE "$ELECTRON_RUN_AS_NODE"
-  CMD=(/bin/sh -c 'exec 3>/run/ai-io/rc >/run/ai-io/out 2>/run/ai-io/err
+  # $0 of the sh = the fifo folder inside (paths.conf: inside-io)
+  CMD=(/bin/sh -c 'exec 3>"$0/rc" >"$0/out" 2>"$0/err"
        "$@"; r=$?; exec </dev/null >/dev/null 2>&1; echo $r >&3; exec 3>&-
-       while set -- /proc/[0-9]*; [ $# -gt 2 ]; do sleep 2; done' ai-sandbox "$REAL" "$@")
+       while set -- /proc/[0-9]*; [ $# -gt 2 ]; do sleep 2; done' "$P_INSIDE_IO" "$REAL" "$@")
 else
   CMD=("$REAL" "${T_ARGS[@]}" "$@")
 fi
@@ -470,8 +469,8 @@ FULL=("$BWRAP" "${ARGS[@]}" "${CMD[@]}")
 USE_AISUP=0
 if [[ ${AISUP:-0} == 1 || $T_AISUP == yes ]]; then
   USE_AISUP=1
-  [[ -x $LIB/aisup ]] || die "aisup is not installed (apt install libseccomp-dev gcc, then bash install.sh again)"
-  act_mkdir "$HOME/.local/state"                # aisup writes its log here
+  [[ -x $LIB/$P_SUPERVISOR ]] || die "$P_SUPERVISOR is not installed (apt install libseccomp-dev gcc, then bash install.sh again)"
+  act_mkdir "$(dirname "$P_AISUP_LOG")"         # aisup writes its log here
 fi
 # Rules for this run = "the tool may start itself" + your policy.conf.
 policy_for_this_run() {
@@ -479,15 +478,16 @@ policy_for_this_run() {
   printf 'allow %s*\n' "$REAL" "$T_EXEC" "${ALSO[@]}"
   if [[ $NODE_MODE == 1 ]]; then printf 'allow /bin/sh -c *\nallow /usr/bin/sleep *\n'; fi
   local p; for p in "${T_EXECALLOW[@]}"; do printf 'allow %s\n' "$p"; done
-  cat "$CONF/policy.conf"
+  cat "$POLICY"
 }
 launch() {   # launch [prefix...] — exec the sandbox, optionally under aisup
   if [[ $USE_AISUP == 1 ]]; then
-    if [[ ${AI_DEBUG:-0} == 1 ]]; then printf '%q ' "$@" "$LIB/aisup" '<(policy)' "${FULL[@]}" >&2; echo >&2; fi
+    if [[ ${AI_DEBUG:-0} == 1 ]]; then printf '%q ' "$@" "$LIB/$P_SUPERVISOR" '<(policy)' "${FULL[@]}" >&2; echo >&2; fi
     export AISUP_NAME="$NAME"                   # shown in the approval dialog
+    export AISUP_LOG="$P_AISUP_LOG" AISUP_DIALOG="$P_DIALOG" AISUP_TITLE="$P_DIALOG_TITLE"
     # The <(...) must be on the exec line itself: bash closes a process
     # substitution's pipe as soon as the command that created it ends.
-    exec "$@" "$LIB/aisup" <(policy_for_this_run) "${FULL[@]}"
+    exec "$@" "$LIB/$P_SUPERVISOR" <(policy_for_this_run) "${FULL[@]}"
   fi
   if [[ ${AI_DEBUG:-0} == 1 ]]; then printf '%q ' "$@" "${FULL[@]}" >&2; echo >&2; fi
   exec "$@" "${FULL[@]}"
