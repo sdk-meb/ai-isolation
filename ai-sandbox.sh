@@ -196,6 +196,27 @@ fi
 
 BWRAP="$(command -v "$P_BWRAP")" || die "bubblewrap ($P_BWRAP) is not installed"
 
+# --- one session per tool ------------------------------------------------------
+# Two sandboxes of one tool share its files (and a gui tool its runtime dir +
+# /tmp), but not their PIDs: an Electron app's single-instance lock then can't
+# tell the two apart and both windows die. So a tool runs once at a time.
+# The lock: fd 9 on <runtime-dir>/<tool><lock-suffix>, read-only, held by
+# this launcher and inherited by aisup, bwrap and everything inside, so it is
+# free again only when the last process of the session has ended.
+if [[ $NAME != "$P_TEST_PROFILE" ]]; then
+  act_mkdir "$P_RUNTIME_DIR" 700
+  LOCK=$P_RUNTIME_DIR/$NAME$P_LOCK_SUFFIX
+  [[ -e $LOCK ]] || : >>"$LOCK"
+  exec 9<"$LOCK"
+  if ! flock -n 9; then
+    msg="[$NAME] is already running — only one session at a time. Close it first."
+    if [[ ! -t 2 && -n ${WAYLAND_DISPLAY:-} ]] && command -v "$P_DIALOG" >/dev/null; then
+      "$P_DIALOG" --warning --title "$P_RUNNING_TITLE" --text "$msg" 2>/dev/null || true
+    fi
+    die "$msg"
+  fi
+fi
+
 # Electron "node mode": an Electron app's own CLI script (e.g. /usr/bin/cursor,
 # which runs ELECTRON_RUN_AS_NODE=1 /usr/share/cursor/cursor cli.js "$@") calls
 # the wrapped binary as plain Node. Keep that variable, skip the Electron-only

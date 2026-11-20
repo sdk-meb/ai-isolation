@@ -221,6 +221,7 @@ runs = copilot                    # other sandboxed tools it starts (see below)
   runs = copilot          # copilot inside VS Code finds its login in ~/.copilot
   ```
 - **Several tools may use the same files** (`[code]` and `[copilot]` both `rw = ~/.copilot`). That is allowed. `add` and `list` print `hint: [x] '~/.copilot' is shared with [y]: both tools see it`; the launcher says nothing.
+- **One session per tool.** If a tool is already running in its sandbox, starting it again is refused (`[x] is already running — only one session at a time`; with no terminal, a `zenity` warning). Two sandboxes of one tool share its files but not their PIDs, so e.g. an Electron app's single-instance lock breaks and both windows die. The lock is `<runtime-dir>/<tool>.lock`, held until the last process of the session ends. A tool started inside another tool's sandbox (`runs =`, nested calls) doesn't take it.
 - `desktop =` (old design) is ignored.
 
 The default tools:
