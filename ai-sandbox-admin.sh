@@ -1,35 +1,16 @@
 #!/usr/bin/env bash
 # =============================================================================
-# ai-sandbox-admin — manage YOUR sandboxed AI tools
+# ai-sandbox-admin — manage your sandboxed AI tools  (install: bash install.sh)
 #
-# Installed by:  bash install.sh   (in the source folder; as root preferred
-#                -> /usr/local, root-owned; as a normal user -> ~/.local)
+#   add [name]       find a tool and sandbox it (asks a few questions)
+#   update [name]    change a tool, or: update secrets
+#   remove <name>    put a tool's real program back (its data is kept)
+#   remove --all     the same for every tool (config kept)
+#   list             every tool and its status; offers to wrap what isn't
+#   check            test the sandbox walls from the current folder
+#   uninstall        remove the programs
 #
-#   uninstall        remove the programs (as root: system; as user: yours)
-#   update secrets   change the secrets rules from a menu (as root:
-#                    /etc/ai-sandbox/secrets.conf; as you: your secrets.conf)
-#
-#   --- as your normal user; config: ~/.config/ai-sandbox/ ---
-#   add [name]       interactive: search, pick, answer a few questions
-#   update [name]    change a tool you added (project, folders, args, env,
-#                    aisup, runs) from a menu: no need to edit tools.conf
-#   remove <name>    take a tool out of the sandbox (its data is kept)
-#   remove --all     put every real program back (config kept)
-#   list             every tool, what it may see, and its status (boxed,
-#                    not-synced, replaced, orphan, missing, removed); then
-#                    offers to wrap what isn't — run it after editing tools.conf
-#   check            test the sandbox walls from the current directory
-#
-# Tools replaced by an update are re-wrapped at every shell start (shell hook).
-# Every change is logged (root: /var/lib/ai-sandbox/actions.log, user:
-# ~/.local/state/ai-sandbox/actions.log) with a backup of anything it
-# overwrites or deletes. Reverse it with:  ai-sandbox-undo   (then: last | <RUN> | all)
-#
-# How a tool is sandboxed: the real program <dir>/<tool> is moved to
-# <dir>/<prefix><tool> and a tiny wrapper takes its place:
-#     exec /usr/local/bin/ai-sandbox run <tool> "$@"
-# So every caller (terminal, menu launcher, IDE, script, absolute path)
-# gets the sandbox. No extra bin folder, no PATH tricks.
+# Config: ~/.config/ai-sandbox/. Every change is logged: undo with ai-sandbox-undo.
 # =============================================================================
 set -euo pipefail
 
@@ -46,10 +27,6 @@ USR_BIN=$P_USER_BIN                   USR_LIB=$P_USER_LIB       # user install
 # --- per-user files (always in the user's home) --------------------------------
 CONF=$P_USER_CONF                     # tools.conf, policy.conf, secrets.conf
 TOOLS=$CONF/$P_TOOLS_FILE
-# left over from the old PATH-wrapper design; only cleaned up now
-OLD_WRAP=$P_LEGACY_DATA/bin
-OLD_DBACK=$P_LEGACY_DATA/desktop-backup
-APPS=$P_DESKTOP_USER
 MARK="# $P_HOOK_MARK"                 # rc-file marker (kept for uninstall)
 
 # which install is active (root install wins: it is the preferred one)
@@ -60,11 +37,18 @@ installed_lib() { if [[ -x $SYS_BIN/$P_NAME ]]; then echo "$SYS_LIB"
                   elif [[ -x $USR_BIN/$P_NAME ]]; then echo "$USR_LIB"
                   else echo "$SRC"; fi; }
 
-# deprecated OLD NEW -> warn; the old form still works until it is removed
-deprecated() { echo "$P_ADMIN: '$1' is deprecated and will be removed in a future version; use: $2" >&2; }
-
 need_user() {
   [[ $EUID -ne 0 ]] || die "run this as your normal user: the config is per user ($(tildify "$CONF"))"
+}
+need_installed() { runner >/dev/null || die "not installed yet: run  bash install.sh  in the source folder"; }
+
+# other_tools NAME -> your other tools, space-separated
+other_tools() { conf_tools "$TOOLS" | grep -vx -e "$1" -e "$P_TEST_PROFILE" | tr '\n' ' ' || true; }
+# runs_ok "B C" OTHERS -> true if every name is one of OTHERS (else says which isn't)
+runs_ok() {
+  local b ok=0
+  for b in $1; do [[ " $2 " == *" $b "* ]] || { echo "  no [$b] in $(_show "$TOOLS")"; ok=1; }; done
+  return $ok
 }
 
 # -----------------------------------------------------------------------------
@@ -72,7 +56,7 @@ need_user() {
 # -----------------------------------------------------------------------------
 ask() {        # ask "question" "default"  -> prints the answer
   local a
-  printf '%s [%s]: ' "$1" "$2" >/dev/tty; tty_read a
+  tty_read a "$1 [$2]: "
   printf '%s' "${a:-$2}"
 }
 ask_yn() {     # ask_yn "question" y|n  -> exit status (no terminal = NO)
@@ -80,7 +64,7 @@ ask_yn() {     # ask_yn "question" y|n  -> exit status (no terminal = NO)
   [[ $2 == y ]] && hint="Y/n"
   # check for a terminal first; don't silence read's stderr, it carries the prompt
   if ! { : </dev/tty; } 2>/dev/null; then echo "$1 -> no (no terminal)" >&2; return 1; fi
-  printf '%s [%s] ' "$1" "$hint" >/dev/tty; tty_read a || { echo "$1 -> no (no input)" >&2; return 1; }
+  tty_read a "$1 [$hint] " || { echo "$1 -> no (no input)" >&2; return 1; }
   a=${a:-$2}
   [[ $a == [yY]* ]]
 }
@@ -89,7 +73,7 @@ choose() {     # choose "prompt" item...  -> CHOICE_I (0-based)
   shift
   for item in "$@"; do printf '  %2d) %s\n' "$i" "$item"; i=$((i + 1)); done
   while :; do
-    printf '%s' "$prompt" >/dev/tty; tty_read n
+    tty_read n "$prompt"
     if [[ $n =~ ^[0-9]+$ ]] && (( n >= 1 && n <= $# )); then CHOICE_I=$((n - 1)); return 0; fi
     echo "  enter a number from 1 to $#"
   done
@@ -100,7 +84,7 @@ choose_many() {  # choose_many "prompt" item...  -> CHOICES (0-based), e.g. "1 4
   shift
   for item in "$@"; do printf '  %2d) %s\n' "$i" "$item"; i=$((i + 1)); done
   while :; do
-    printf '%s' "$prompt" >/dev/tty; tty_read n
+    tty_read n "$prompt"
     CHOICES=() ok=yes
     for x in ${n//,/ }; do
       if [[ $x =~ ^[0-9]+$ ]] && (( x >= 1 && x <= $# )); then CHOICES+=($((x - 1))); else ok=no; fi
@@ -126,17 +110,8 @@ search_desktop() {
   read -ra dirs <<<"$P_DESKTOP_DIRS"
   for d in "${dirs[@]}"; do for f in "$d"/*.desktop; do
     [[ -f $f ]] || continue
-    if grep -qxF "$P_LEGACY_DESKTOP_TAG" "$f"; then continue; fi    # one of ours
     if grep -qiE "^(Name|Exec)=.*$1" "$f"; then echo "$f"; fi
   done; done
-}
-
-# DEPRECATED: only reachable through `ai-sandbox-admin search`
-cmd_search() {
-  local q=${1:-}
-  [[ $q =~ ^[A-Za-z0-9._-]+$ ]] || die "usage: $P_ADMIN search <name>"
-  echo "Programs:";       search_bins "$q"    | sed 's/^/  /'
-  echo "Menu launchers:"; search_desktop "$q" | sed 's/^/  /'
 }
 
 # -----------------------------------------------------------------------------
@@ -151,7 +126,7 @@ wrapper_text() {     # wrapper_text NAME PRE RUNNER [ORIG]  (ORIG = an extra pro
 #!/bin/sh
 # $P_WRAPPER_TAG — runs '$1' sandboxed (made by $P_ADMIN).
 # Real program: $2
-# Undo: $P_ADMIN remove $1   (or: $P_ADMIN reset)
+# Undo: $P_ADMIN remove $1
 exec $3 run $via$1 "\$@"
 EOF
 }
@@ -177,7 +152,7 @@ priv_for() {
 }
 
 # wrap_original NAME ORIG PRE RUNNER MODE [extra]
-#   MODE ask   = ask before the first rename (sync)
+#   MODE ask   = ask before the first rename (list)
 #        yes   = already confirmed (add)
 #        quiet = only re-wrap something that was wrapped before (shell hook)
 #   extra      = ORIG is not the tool's main program (its wrapper says --via ORIG)
@@ -195,12 +170,14 @@ wrap_original() {
     return 0
   fi
   if is_wrapper "$orig"; then
-    [[ $(cat "$orig") != "$want" ]] || { [[ $mode == quiet || ${OK_QUIET:-0} == 1 ]] || echo "ok:         $orig"; return 0; }
+    # same exec + real program = ok (comment lines may differ between versions)
+    [[ $(grep -E '^(exec |# Real program:)' "$orig") != "$(grep -E '^(exec |# Real program:)' <<<"$want")" ]] \
+      || { [[ $mode == quiet || ${OK_QUIET:-0} == 1 ]] || echo "ok:         $orig"; return 0; }
   elif [[ -e $orig || -L $orig ]]; then
     if [[ -e $pre || -L $pre ]]; then
       echo "re-wrap:    $orig was replaced (update?)"
     elif [[ $mode == quiet ]]; then
-      return 0                                           # never wrapped yet: sync/add decide
+      return 0                                           # never wrapped yet: list/add decide
     elif [[ $mode == ask ]] && ! ask_yn "[$name] move $orig -> $pre and put a wrapper at $orig?" y; then
       warn "[$name] skipped: $orig still runs UNSANDBOXED"; return 0
     fi
@@ -293,20 +270,6 @@ for_wrapped() {
   done
 }
 
-# remove what the old PATH-wrapper design generated (bin dir + menu launchers)
-legacy_cleanup() {
-  local f b
-  if [[ -d $OLD_WRAP ]]; then act_rm "$OLD_WRAP"; echo "removed:    $OLD_WRAP (old PATH wrappers)"; fi
-  for f in "$APPS"/*.desktop; do
-    [[ -f $f ]] && grep -qxF "$P_LEGACY_DESKTOP_TAG" "$f" || continue
-    act_rm "$f"; echo "removed:    $f (old sandboxed launcher)"
-    b="$OLD_DBACK/$(basename "$f")"
-    if [[ -f $b ]]; then act_mv "$b" "$f"; echo "restored:   $f"; fi
-  done
-  if [[ -d $OLD_DBACK && -z $(ls -A "$OLD_DBACK") ]]; then act_rm "$OLD_DBACK"; fi
-  update-desktop-database "$APPS" 2>/dev/null || true
-}
-
 cmd_verify() {       # quick check, run by shell-hook.sh at every shell start
   local quiet=${1:-} run
   if (( EUID == 0 )); then [[ $quiet == -q ]] && return 0; need_user; fi
@@ -321,12 +284,11 @@ cmd_verify() {       # quick check, run by shell-hook.sh at every shell start
   for_wrapped _verify_one
 }
 
-cmd_sync() {
+wrap_all() {
   need_user
   local run name i
-  run=$(runner) || die "not installed yet: run  bash install.sh  in the source folder (as root preferred)"
+  run=$(runner) || need_installed
   ensure_conf "$CONF" "$(installed_lib)"
-  legacy_cleanup
 
   for name in $(conf_tools "$TOOLS"); do
     [[ $name != "$P_TEST_PROFILE" ]] || { warn "'$name' is reserved, skipped"; continue; }
@@ -335,9 +297,6 @@ cmd_sync() {
       warn "[$name] has no 'wrapped =' line, so nothing starts it sandboxed."
       warn "        set  exec = <dir>/$P_REAL_PREFIX<x>  +  wrapped = <dir>/<x>  (or: remove + add)"
       continue
-    fi
-    if (( ${#T_DESKTOP[@]} )); then
-      warn "[$name] 'desktop =' is ignored now: launchers run $T_WRAPPED, which is the wrapper"
     fi
     local mode=${SYNC_MODE:-ask}    # yes = already confirmed (list)
     wrap_original "$name" "$T_WRAPPED" "$T_EXEC" "$run" "$mode"
@@ -362,7 +321,7 @@ cmd_list() {
   if (( EUID == 0 )) || ! runner >/dev/null; then return 0; fi
   echo
   if ask_yn "Wrap the $LIST_TODO not-synced/replaced tool(s) now?" y; then
-    echo; SYNC_MODE=yes OK_QUIET=1 cmd_sync
+    echo; SYNC_MODE=yes OK_QUIET=1 wrap_all
   else
     echo "Nothing changed. They still run UNSANDBOXED."
   fi
@@ -370,14 +329,13 @@ cmd_list() {
 
 cmd_check() {
   local run
-  run=$(runner) || die "not installed yet: run  bash install.sh  in the source folder"
+  run=$(runner) || need_installed
   AI_SANDBOX_BIN=$run exec bash "$(installed_lib)/$P_CHECK_SCRIPT"
 }
 
-cmd_reset() {
+cmd_remove_all() {
   need_user
   for_wrapped unwrap_original
-  legacy_cleanup
   echo "Every real program is back in place (config kept in $CONF)."
 }
 
@@ -390,15 +348,6 @@ add_hook() {         # add_hook RCFILE HOOKFILE
     act_hook "$1" "$MARK" "[ -r $2 ] && . $2"
   fi
   echo "shell hook: $1"
-}
-# unhook RCFILE MARK -> the file without our block (MARK, the line after it,
-# and the blank line add_hook put before it)
-unhook() {
-  awk -v m="$2" '{ L[NR] = $0 } END {
-      for (i = 1; i <= NR; i++)
-        if (L[i] == m) { if (i > 1 && L[i-1] == "") D[i-1] = 1; D[i] = 1; D[i+1] = 1; i++ }
-      for (i = 1; i <= NR; i++) if (!(i in D)) print L[i]
-    }' "$1"
 }
 remove_hook() {
   [[ -f $1 ]] && grep -qF "$MARK" "$1" || return 0
@@ -464,7 +413,7 @@ cmd_install() {
     fi
   done
   echo "programs:   $BIN/$P_NAME, $BIN/$P_ADMIN, $BIN/$P_UNDO, $LIBDIR/"
-  if (( EUID == 0 )); then      # the admin's own secrets rules (each user's: see sync)
+  if (( EUID == 0 )); then      # the admin's own secrets rules (each user gets one at first use)
     act_mkdir "$(dirname "$SECRETS_CONF")" 755
     ensure_secrets_conf "$SECRETS_CONF" etc 644
     echo "secrets:    $LIBDIR/$P_SECRETS_LIST (built-in), $SECRETS_CONF (yours)"
@@ -495,7 +444,7 @@ cmd_install() {
     echo "Done. Each user now runs once, as themselves:   $P_ADMIN list"
     echo "(that creates $(tildify "$CONF")/ and wraps their tools)."
   else
-    cmd_sync
+    wrap_all
     echo "Done."
   fi
 }
@@ -511,8 +460,6 @@ cmd_uninstall() {
     [[ -x $USR_BIN/$P_NAME ]] || [[ ! -x $SYS_BIN/$P_NAME ]] \
       || die "this is a system install: root removes it. To stop using it yourself: $P_ADMIN remove --all"
     for_wrapped unwrap_original
-    legacy_cleanup
-    act_rm "$P_LEGACY_DATA"
   fi
 
   for rc in "${RCS[@]}"; do remove_hook "$rc"; done
@@ -705,10 +652,10 @@ pick_home_paths() {
 
 cmd_add() {
   need_user
-  runner >/dev/null || die "not installed yet: run  bash install.sh  in the source folder (as root preferred)"
+  need_installed
   ensure_conf "$CONF" "$(installed_lib)"
   local q=${1:-}
-  if [[ -z $q ]]; then printf 'AI tool to search for (e.g. claude, cursor, aider): ' >/dev/tty; tty_read q; fi
+  if [[ -z $q ]]; then tty_read q 'AI tool to search for (e.g. claude, cursor, aider): '; fi
   [[ $q =~ ^[A-Za-z0-9._-]+$ ]] || die "use letters, digits, . _ - only"
 
   # --- 1. find the program(s) -----------------------------------------------
@@ -730,7 +677,7 @@ cmd_add() {
   for i in "${CHOICES[@]}"; do
     if   (( i <  ${#bins[@]} )); then picks+=("${bins[i]}")
     elif (( i == ${#bins[@]} )); then
-      printf 'Full path(s), separated by spaces: ' >/dev/tty; tty_read x
+      tty_read x 'Full path(s), separated by spaces: '
       read -ra x <<<"$x"; picks+=("${x[@]}")
     else echo "cancelled"; return 0
     fi
@@ -852,18 +799,15 @@ cmd_add() {
   if ask_yn "Ask before it runs unknown programs (aisup)?" n; then aisup=yes; fi
   # other sandboxed tools it starts (vscode -> copilot, a CLI -> a GUI app):
   # they run inside its sandbox, which then also gets their files
-  local runs="-" others b ok
-  others=$(conf_tools "$TOOLS" | grep -vx -e "$name" -e "$P_TEST_PROFILE" | tr '\n' ' ') || true
+  local runs="-" others
+  others=$(other_tools "$name")
   if [[ -n ${others// /} ]]; then
     echo "Your other sandboxed tools: $others"
     while :; do
       runs=$(ask "Tools it may run, with their files ('-' = none)" "-")
       [[ $runs == - ]] && break
-      runs=${runs//,/ } ok=yes
-      for b in $runs; do
-        if [[ " $others " != *" $b "* ]]; then echo "  no [$b] in $TOOLS"; ok=no; fi
-      done
-      [[ $ok == no ]] || break
+      runs=${runs//,/ }
+      runs_ok "$runs" "$others" && break
     done
   fi
   if [[ $type == gui ]]; then                              # app's own helpers
@@ -933,8 +877,8 @@ cmd_add() {
 cmd_remove() {
   need_user
   local name=${1:-}
-  if [[ $name == --all ]]; then cmd_reset; return; fi
-  if [[ -z $name ]]; then list_tools "$TOOLS"; printf 'Tool to remove: ' >/dev/tty; tty_read name; fi
+  if [[ $name == --all ]]; then cmd_remove_all; return; fi
+  if [[ -z $name ]]; then list_tools "$TOOLS"; tty_read name 'Tool to remove: '; fi
   conf_tools "$TOOLS" | grep -qx -- "$name" || die "'$name' is not configured"
   # rename mode: put the real program back first
   conf_load "$TOOLS" "$name" || true
@@ -1036,8 +980,9 @@ update_tool() {
     case $CHOICE_I in
       0) x=$(ask "Folder it may write (cwd = where it is started)" "$(sec_all project || echo cwd)")
          if [[ $x != cwd ]]; then
-           p=$(readlink -m -- "$(expand_home "$x")")
+           p=$(expand_home "$x")
            if [[ $p != /* ]]; then echo "  use cwd, a full path or ~/..."; continue; fi
+           p=$(readlink -m -- "$p")
            if [[ $p == / || $p == "$HOME" ]]; then echo "  refused: that is your whole home (or /)"; continue; fi
            if l=$(touches_secret "$p"); then echo "  refused: it would expose the secret $(_show "$l")"; continue; fi
            x=$(_show "$p")
@@ -1086,16 +1031,13 @@ update_tool() {
          sec_set env-pass "$x" ;;
       6) if ask_yn "Ask before it runs unknown programs (aisup)?" "$([[ $(sec_all aisup) == yes ]] && echo y || echo n)"
          then sec_set aisup yes; else sec_set aisup no; fi ;;
-      7) local others ok=yes b
-         others=$(conf_tools "$TOOLS" | grep -vx -e "$name" -e "$P_TEST_PROFILE" | tr '\n' ' ') || true
+      7) local others
+         others=$(other_tools "$name")
          if [[ -z ${others// /} ]]; then echo "  you have no other sandboxed tools"; continue; fi
          echo "Your other sandboxed tools: $others"
          x=$(ask "Tools it may run, with their files ('-' = none)" "$(sec_all runs || echo -)")
          [[ $x == - ]] && x=""; x=${x//,/ }
-         for b in $x; do
-           if [[ " $others " != *" $b "* ]]; then echo "  no [$b] in $(_show "$TOOLS")"; ok=no; fi
-         done
-         [[ $ok == yes ]] || continue
+         runs_ok "$x" "$others" || continue
          sec_set runs "$(trim "$x")" ;;
       8|9) if (( CHOICE_I == 8 )); then key=policy l=$P_POLICY_FILE; else key=secrets l=$P_SECRETS_CONF; fi
          x=$(ask "File in $(_show "$CONF") for its $key, used INSTEAD of the shared $l ('-' = the shared one)" \
@@ -1139,7 +1081,7 @@ update_secrets() {
     file=$SECRETS_CONF words="deny allow" mode=644 kind=etc
     act_mkdir "$(dirname "$file")" 755
   else
-    runner >/dev/null || die "not installed yet: run  bash install.sh  in the source folder (as root preferred)"
+    need_installed
     ensure_conf "$CONF" "$(installed_lib)"
     file=$SECRETS_USER_CONF mode=600 words="deny allow" kind=user
     if [[ $(readlink -m -- "$(installed_lib)") == "$SECRETS_ROOT_LIB" ]]; then words=deny kind=user-root; fi
@@ -1218,7 +1160,7 @@ cmd_update() {
   local name=${1:-}
   if [[ $name == secrets ]]; then update_secrets; return; fi
   (( EUID != 0 )) || die "as root only:  $P_ADMIN update secrets   ($SECRETS_CONF). Tools are per user: run update as the user."
-  runner >/dev/null || die "not installed yet: run  bash install.sh  in the source folder (as root preferred)"
+  need_installed
   ensure_conf "$CONF" "$(installed_lib)"
   if [[ -z $name ]]; then
     local -a names=()
@@ -1243,14 +1185,6 @@ case "${1:-}" in
   update)    shift; cmd_update "${1:-}" ;;
   list)      cmd_list ;;
   check)     cmd_check ;;
-  # internal, not for users: the shell hook calls `verify -q` at every shell start
-  verify)    shift; cmd_verify "${1:-}" ;;
-  # --- DEPRECATED: still work, will be removed in a future version ---
-  # (`reset` is named in the comment of wrappers made so far; keep it until
-  #  those are gone or the wrapper text is changed)
-  sync)      deprecated sync "$P_ADMIN list"; cmd_sync ;;
-  reset)     deprecated reset "$P_ADMIN remove --all"; cmd_reset ;;
-  search)    deprecated search "$P_ADMIN add (it searches first)"; shift; cmd_search "${1:-}" ;;
-  # ------------------------------------------------------------------
+  verify)    shift; cmd_verify "${1:-}" ;;   # internal: the shell hook, at every shell start
   *) awk 'NR > 2 && /^# =+$/ { exit } NR > 2' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

@@ -239,7 +239,6 @@ secrets = secrets-claude.conf     # its own secrets rules, INSTEAD of secrets.co
   policy = policy-copilot.conf    # stricter exec rules for this tool only
   ```
   Every FILE is a **file name in `~/.config/ai-sandbox/`** (sub-folders ok; no `/`, `~` or `..`, and a symlink may not point out of the folder). So, like `tools.conf`, it is never visible inside a sandbox and can't be made writable by `rw`. It must exist, belong to you, and not be group/world-writable. Otherwise the tool shows as `broken` in `list` and won't start. `update <name>` can set `policy` and `secrets` and offers to create the file as a copy of the shared one. A tool started through `runs =` runs inside the caller's sandbox, so the **caller's** policy and secrets apply.
-- `desktop =` (old design) is ignored.
 
 The default tools:
 

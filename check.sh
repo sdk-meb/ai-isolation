@@ -41,7 +41,7 @@ read -ra ro <<<"$P_HOST_RO"
 for d in "${ro[@]}"; do
 t "$d is read-only"              "! touch $(q "$d/.$P_NAME-test")"
 done
-t "sandbox config invisible"     "test ! -e $(q "$P_USER_CONF") && test ! -e $(q "$P_LEGACY_DATA")"
+t "sandbox config invisible"     "test ! -e $(q "$P_USER_CONF")"
 
 # --- project works ---
 t "project is writable"          "touch $(q ".$P_NAME-test") && rm $(q ".$P_NAME-test")"

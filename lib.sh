@@ -5,50 +5,42 @@
 die()  { echo "${P_NAME:-sandbox}: $*" >&2; exit 1; }
 warn() { echo "${P_NAME:-sandbox}: warning: $*" >&2; }
 
-# Remove spaces at both ends.
-trim() {
-  local s=$1
-  s="${s#"${s%%[![:space:]]*}"}"
-  s="${s%"${s##*[![:space:]]}"}"
-  printf '%s' "$s"
-}
+# The REPLY forms (strip, home_of) run per config line: no $(...) subshell.
+# strip S -> REPLY = S without spaces at both ends
+strip() { REPLY=${1#"${1%%[![:space:]]*}"}; REPLY=${REPLY%"${REPLY##*[![:space:]]}"}; }
+trim()  { strip "$1"; printf '%s' "$REPLY"; }
 
-# "~/x" -> "$HOME/x"  (HOME of whoever runs the tool)
-expand_home() {
-  local v=$1
-  if   [[ $v == "~" ]];    then v=$HOME
-  elif [[ $v == "~/"* ]];  then v="$HOME/${v:2}"
-  fi
-  printf '%s' "$v"
+# home_of S -> REPLY = S with a leading ~ as $HOME (of whoever runs the tool)
+home_of() {
+  REPLY=$1
+  if   [[ $REPLY == "~" ]];   then REPLY=$HOME
+  elif [[ $REPLY == "~/"* ]]; then REPLY=$HOME/${REPLY:2}; fi
 }
+expand_home() { home_of "$1"; printf '%s' "$REPLY"; }
 
 # =============================================================================
 # paths.conf — every name, folder and file name the scripts use (no names in
 # the code). It sits next to this file; each "key = value" becomes P_<KEY>
 # (e.g. system-lib -> P_SYSTEM_LIB). FAIL CLOSED: anything wrong stops here.
 # =============================================================================
-# paths_expand VALUE -> "~" at the start of each word = $HOME, {key} = an
-# earlier key, {uid} = your user id
+# paths_expand VALUE -> REPLY: "~" at the start of each word = $HOME,
+# {key} = an earlier key, {uid} = your user id (status 1: REPLY = the error)
 paths_expand() {
-  local v=$1 out="" w ref var sep=""
+  local out="" w ref var sep=""
   local -a words
-  read -ra words <<<"$v"
-  for w in "${words[@]}"; do
-    if   [[ $w == "~" ]];   then w=$HOME
-    elif [[ $w == "~/"* ]]; then w="$HOME/${w:2}"; fi
-    out+="$sep$w"; sep=" "
-  done
+  read -ra words <<<"$1"
+  for w in "${words[@]}"; do home_of "$w"; out+="$sep$REPLY"; sep=" "; done
   while [[ $out =~ \{([a-z][a-z0-9-]*)\} ]]; do
     ref=${BASH_REMATCH[1]}
-    if [[ $ref == uid ]]; then var=$(id -u)
+    if [[ $ref == uid ]]; then var=$UID
     else
       var=P_${ref//-/_}; var=${var^^}
-      [[ -n ${!var+x} ]] || { echo "unknown {$ref} (define it above)"; return 1; }
+      [[ -n ${!var+x} ]] || { REPLY="unknown {$ref} (define it above)"; return 1; }
       var=${!var}
     fi
     out=${out//"{$ref}"/"$var"}
   done
-  printf '%s' "$out"
+  REPLY=$out
 }
 
 # paths_load FILE -> sets P_<KEY> for every line; $XDG_* override xdg-*
@@ -57,9 +49,9 @@ paths_load() {
   [[ -f $file ]] || { echo "$file: not found" >&2; return 1; }
   while IFS= read -r line || [[ -n $line ]]; do
     n=$((n + 1))
-    line=$(trim "${line%%#*}")
+    strip "${line%%#*}"; line=$REPLY
     [[ -n $line ]] || continue
-    key=$(trim "${line%%=*}")
+    strip "${line%%=*}"; key=$REPLY
     if [[ $line != *=* || ! $key =~ ^[a-z][a-z0-9-]*$ ]]; then
       echo "$file line $n: not understood: '$line' (use: key = value)" >&2; return 1
     fi
@@ -72,7 +64,9 @@ paths_load() {
       *)           val="" ;;
     esac
     if [[ -z $val ]]; then
-      val=$(paths_expand "$(trim "${line#*=}")") || { echo "$file line $n: $val" >&2; return 1; }
+      strip "${line#*=}"
+      paths_expand "$REPLY" || { echo "$file line $n: $REPLY" >&2; return 1; }
+      val=$REPLY
     fi
     var=P_${key//-/_}; var=${var^^}
     printf -v "$var" '%s' "$val"
@@ -85,7 +79,7 @@ paths_load() {
              check-script hook-script log-file state-backups state-created xdg-config \
              xdg-state xdg-data xdg-cache xdg-runtime system-bin system-lib system-etc \
              system-state system-rc user-bin user-lib user-rc user-conf user-state \
-             runtime-dir aisup-log legacy-data legacy-desktop-tag desktop-user bwrap dialog \
+             runtime-dir aisup-log desktop-user bwrap dialog \
              sudo cc cc-flags cc-libs seccomp-header inside-marker inside-io inside-path \
              inside-shell host-ro host-links host-ro-try home-ro-try pass-env gui-dev-try \
              gui-ro refuse-project running-title lock-suffix search-dirs desktop-dirs home-scan aliases check-dns-host; do
@@ -130,64 +124,73 @@ conf_ref() {
   printf '%s' "$p"
 }
 
-# conf_files FILE  ->  FILE, then every file it includes (recursively, each
-# once), one per line. Status 1 + message on stderr if an include is wrong.
-conf_files() {
+# conf_read FILE  ->  reads FILE and every file it includes (recursively,
+# each once). Sets CONF_FILES (array of paths, FILE first) and CONF_TEXT (all
+# of them, each after a line "@file PATH": a new file, no section open).
+# Status 1 + message on stderr if an include is wrong. With CONF_CACHE=1 (the
+# launcher, which never writes the config) each FILE is read once per run.
+declare -gA _CONF_TEXT=() _CONF_FILES=()
+conf_read() {
+  local key=$1
+  if [[ ${CONF_CACHE:-0} == 1 && -n ${_CONF_TEXT[$key]+x} ]]; then
+    CONF_TEXT=${_CONF_TEXT[$key]}; mapfile -t CONF_FILES <<<"${_CONF_FILES[$key]}"; return 0
+  fi
   local -A seen=()
-  _conf_files() {
-    local f=$1 line key p section=no
+  CONF_FILES=() CONF_TEXT=""
+  _conf_read() {
+    local f=$1 line p section=no
     [[ -z ${seen[$f]:-} ]] || return 0
     seen[$f]=1
-    printf '%s\n' "$f"
+    CONF_FILES+=("$f"); CONF_TEXT+="@file $f"$'\n'
     [[ -f $f ]] || return 0
     local -a inc=()
     while IFS= read -r line || [[ -n $line ]]; do
-      line=$(trim "${line%%#*}")
-      [[ -n $line ]] || continue
+      CONF_TEXT+=$line$'\n'
+      strip "${line%%#*}"; line=$REPLY
       if [[ $line =~ ^\[([A-Za-z0-9_-]+)\]$ ]]; then section=yes; continue; fi
-      key=$(trim "${line%%=*}")
-      [[ $line == *=* && $key == include ]] || continue
-      if [[ $section == yes ]]; then
-        echo "$(basename "$f"): 'include' must be above the first [section]" >&2; return 1
-      fi
-      p=$(conf_ref "$(trim "${line#*=}")") || { echo "$(basename "$f"): include $p" >&2; return 1; }
+      [[ $line == *=* ]] || continue
+      strip "${line%%=*}"; [[ $REPLY == include ]] || continue
+      if [[ $section == yes ]]; then echo "${f##*/}: 'include' must be above the first [section]" >&2; return 1; fi
+      strip "${line#*=}"
+      p=$(conf_ref "$REPLY") || { echo "${f##*/}: include $p" >&2; return 1; }
       inc+=("$p")
     done < "$f"
-    for p in "${inc[@]}"; do _conf_files "$(readlink -m -- "$p")" || return 1; done
+    for p in "${inc[@]}"; do _conf_read "$p" || return 1; done
   }
-  _conf_files "$(readlink -m -- "$1")"
+  _conf_read "$(readlink -m -- "$1")" || return 1
+  if [[ ${CONF_CACHE:-0} == 1 ]]; then
+    _CONF_TEXT[$key]=$CONF_TEXT; _CONF_FILES[$key]=$(printf '%s\n' "${CONF_FILES[@]}")
+  fi
 }
 
-# conf_cat FILE  ->  FILE and its includes, each preceded by a line
-# "@file PATH" (a new file: no section is open). Nothing if an include is wrong.
-conf_cat() {
-  local f files
-  files=$(conf_files "$1") || return 1
-  while IFS= read -r f; do
-    printf '@file %s\n' "$f"
-    [[ ! -f $f ]] || cat -- "$f"
-    echo
-  done <<<"$files"
-}
+# conf_files FILE  ->  FILE, then every file it includes, one per line
+conf_files() { conf_read "$1" || return 1; printf '%s\n' "${CONF_FILES[@]}"; }
 
 # conf_file_of FILE NAME  ->  the file (FILE or one it includes) holding [NAME]
 conf_file_of() {
-  awk -v sec="[$2]" '
-    /^@file / { f = substr($0, 7); next }
-    { t = $0; sub(/#.*/, "", t); gsub(/^[ \t]+|[ \t]+$/, "", t) }
-    t == sec { print f; exit }' < <(conf_cat "$1")
+  local line f=""
+  conf_read "$1" || return 1
+  while IFS= read -r line; do
+    if [[ $line == "@file "* ]]; then f=${line#@file }; continue; fi
+    strip "${line%%#*}"
+    if [[ $REPLY == "[$2]" ]]; then printf '%s\n' "$f"; return 0; fi
+  done <<<"$CONF_TEXT"
 }
 
-# conf_tools FILE  ->  prints every [section] name (FILE and its includes), one per line
+# conf_tools FILE  ->  every [section] name (FILE and its includes), one per line
 conf_tools() {
-  conf_cat "$1" | sed -n 's/^[[:space:]]*\[\([A-Za-z0-9_-]*\)\][[:space:]]*$/\1/p'
+  local line
+  conf_read "$1" || return 0
+  while IFS= read -r line; do
+    strip "$line"
+    if [[ $REPLY =~ ^\[([A-Za-z0-9_-]*)\]$ ]]; then printf '%s\n' "${BASH_REMATCH[1]}"; fi
+  done <<<"$CONF_TEXT"
 }
 
 # conf_load FILE NAME  ->  fills the T_* variables from section [NAME]
 #   returns 0 = found, 1 = no such section, 2 = syntax error
 conf_load() {
-  local file=$1 want=$2 line key val section="" found=1 cur where="" files
-  cur=$(basename "$file")
+  local file=$1 want=$2 line key val section="" found=1 cur=${1##*/} where=""
   local -a words
 
   # defaults
@@ -195,12 +198,12 @@ conf_load() {
   # T_EXECS[i] is the real program behind the wrapper at T_WRAPS[i].
   # T_EXEC/T_WRAPPED = the first pair (the main program).
   T_EXEC="" T_TYPE=cli T_PROJECT=cwd T_AISUP=no T_WRAPPED="" T_EXECNEWEST="" T_POLICY="" T_SECRETS=""
-  T_EXECS=() T_WRAPS=() T_RUNS=() T_ARGS=() T_RO=() T_RW=() T_RWFILE=() T_ENVSET=() T_ENVPASS=() T_EXECALLOW=() T_DESKTOP=()
+  T_EXECS=() T_WRAPS=() T_RUNS=() T_ARGS=() T_RO=() T_RW=() T_RWFILE=() T_ENVSET=() T_ENVPASS=() T_EXECALLOW=()
 
-  files=$(conf_files "$file") || return 2          # a wrong include: syntax error
-  while IFS= read -r line || [[ -n $line ]]; do
-    if [[ $line == "@file "* ]]; then cur=$(basename "${line#@file }"); section=""; continue; fi
-    line=$(trim "${line%%#*}")                     # drop comments + spaces
+  conf_read "$file" || return 2                    # a wrong include: syntax error
+  while IFS= read -r line; do
+    if [[ $line == "@file "* ]]; then cur=${line##*/}; section=""; continue; fi
+    strip "${line%%#*}"; line=$REPLY               # drop comments + spaces
     [[ -z $line ]] && continue
 
     if [[ $line =~ ^\[([A-Za-z0-9_-]+)\]$ ]]; then  # [section]
@@ -214,12 +217,13 @@ conf_load() {
     [[ $section == "$want" ]] || continue
 
     if [[ $line != *=* ]]; then echo "$cur [$want]: bad line: $line" >&2; return 2; fi
-    key=$(trim "${line%%=*}")
-    val=$(expand_home "$(trim "${line#*=}")")
+    strip "${line%%=*}"; key=$REPLY
+    strip "${line#*=}"; home_of "$REPLY"; val=$REPLY
 
     case $key in
       policy|secrets)
-        val=$(conf_ref "$(trim "${line#*=}")") || { echo "$cur [$want]: $key $val" >&2; return 2; }
+        strip "${line#*=}"
+        val=$(conf_ref "$REPLY") || { echo "$cur [$want]: $key $val" >&2; return 2; }
         if [[ $key == policy ]]; then T_POLICY=$val; else T_SECRETS=$val; fi ;;
       include)    echo "$cur [$want]: 'include' must be above the first [section]" >&2; return 2 ;;
       exec)       T_EXECS+=("$val"); [[ -n $T_EXEC ]] || T_EXEC=$val ;;
@@ -236,10 +240,9 @@ conf_load() {
       env-set)    T_ENVSET+=("$val") ;;
       exec-allow) T_EXECALLOW+=("$val") ;;
       runs)       read -ra words <<<"$val"; T_RUNS+=("${words[@]}") ;;
-      desktop)    T_DESKTOP+=("$val") ;;
       *) echo "$cur [$want]: unknown key '$key'" >&2; return 2 ;;
     esac
-  done < <(conf_cat "$file")
+  done <<<"$CONF_TEXT"
   if (( found == 0 && (${#T_EXECS[@]} > 1 || ${#T_WRAPS[@]} > 1) && ${#T_EXECS[@]} != ${#T_WRAPS[@]} )); then
     echo "$where [$want]: ${#T_EXECS[@]} 'exec' but ${#T_WRAPS[@]} 'wrapped' lines — each wrapped program needs its own exec" >&2
     return 2
@@ -255,7 +258,7 @@ conf_load() {
 #                                 root-owned 644 next to lib.sh
 #   /etc/ai-sandbox/secrets.conf  admin additions/exceptions (root-owned;
 #                                 created empty by a root install)
-#   ~/.config/ai-sandbox/secrets.conf  your own additions (created by sync):
+#   ~/.config/ai-sandbox/secrets.conf  your own additions (created at first use):
 #                                 root install: 'deny' only (it is yours, so
 #                                 it may only ADD secrets); user install:
 #                                 'deny' and 'allow'
@@ -300,14 +303,14 @@ secrets_parse() {
   local -a keep
   while IFS= read -r line || [[ -n $line ]]; do
     n=$((n + 1))
-    line=$(trim "${line%%#*}")
+    strip "${line%%#*}"; line=$REPLY
     [[ -n $line ]] || continue
     verb=${line%%[[:space:]]*}
-    path=$(trim "${line#"$verb"}")
+    strip "${line#"$verb"}"; path=$REPLY
     if [[ $words != *" $verb "* || -z $path ]]; then
       echo "$P_NAME: $file line $n: not understood: '$line' (use:${words% })" >&2; return 1
     fi
-    path=$(expand_home "$path")
+    home_of "$path"; path=$REPLY
     [[ $path == /* ]] || { echo "$P_NAME: $file line $n: '$path' is not a full path (use ~/... or /...)" >&2; return 1; }
     case $verb in
       deny)  SECRETS+=("$path") ;;
@@ -394,18 +397,18 @@ touches_secret() {     # touches_secret PATH -> prints the secret it would expos
 # conf_data_paths FILE  ->  "section<TAB>path" for every rw, rw-file and ro
 # line: the data dirs each tool owns
 conf_data_paths() {
-  local line key section=""
-  while IFS= read -r line || [[ -n $line ]]; do
+  local line section=""
+  conf_read "$1" || return 0
+  while IFS= read -r line; do
     if [[ $line == "@file "* ]]; then section=""; continue; fi
-    line=$(trim "${line%%#*}")
-    [[ -z $line ]] && continue
+    strip "${line%%#*}"; line=$REPLY
     if [[ $line =~ ^\[([A-Za-z0-9_-]+)\]$ ]]; then section=${BASH_REMATCH[1]}; continue; fi
     [[ -n $section && $line == *=* ]] || continue
-    key=$(trim "${line%%=*}")
-    case $key in
-      rw|rw-file|ro) printf '%s\t%s\n' "$section" "$(expand_home "$(trim "${line#*=}")")" ;;
+    strip "${line%%=*}"
+    case $REPLY in
+      rw|rw-file|ro) strip "${line#*=}"; home_of "$REPLY"; printf '%s\t%s\n' "$section" "$REPLY" ;;
     esac
-  done < <(conf_cat "$1")
+  done <<<"$CONF_TEXT"
 }
 
 # conf_shared_hints FILE NAME  ->  several tools may use the same files (e.g.
@@ -756,6 +759,16 @@ act_hook() {
   "${PRIV[@]}" mv -fT "$ACT_TMP" "$f" || return 1
 }
 
+# unhook RCFILE MARK -> the file without our block (MARK, the line after it,
+# and the blank line add_hook put before it)
+unhook() {
+  awk -v m="$2" '{ L[NR] = $0 } END {
+      for (i = 1; i <= NR; i++)
+        if (L[i] == m) { if (i > 1 && L[i-1] == "") D[i-1] = 1; D[i] = 1; D[i+1] = 1; i++ }
+      for (i = 1; i <= NR; i++) if (!(i in D)) print L[i]
+    }' "$1"
+}
+
 # act_divert ORIG DIVERTED  — a file owned by a Debian package: let dpkg itself
 # move it aside (dpkg-divert --rename), so package upgrades install the new
 # version at DIVERTED and never overwrite the wrapper at ORIG.
@@ -788,21 +801,14 @@ newest_of() {
   printf '%s\n' "${all[@]}" | sort -V | tail -1
 }
 
-# tty_read VAR: read one line from the keyboard, one key at a time, so it
-# ends on Enter whatever the terminal sends: \n, or a bare \r (^M) when a
-# crashed TUI left the terminal without CR->NL. Backspace works.
+# tty_read VAR [PROMPT]: read one line from the keyboard (readline: arrows,
+# backspace, Ctrl-U, paste and UTF-8 all work). `stty sane` first, so a TUI
+# that crashed and left the terminal raw (no echo, Enter = ^M) can't eat the
+# input. Echo goes to the terminal, never into a $(...) of the caller.
 tty_read() {
-  local _c _l="" _rc=0
-  while :; do
-    IFS= read -rsn1 _c </dev/tty || { _rc=1; break; }
-    case $_c in
-      ""|$'\n'|$'\r') break ;;
-      $'\177'|$'\b') if [[ -n $_l ]]; then _l=${_l%?}; printf '\b \b' >/dev/tty; fi ;;
-      $'\003') _rc=130; break ;;
-      *) _l+=$_c; printf '%s' "$_c" >/dev/tty ;;
-    esac
-  done
-  printf '\n' >/dev/tty
+  local _l _rc=0
+  stty sane </dev/tty 2>/dev/null || true
+  IFS= read -e -r -p "${2:-}" _l </dev/tty >/dev/tty 2>/dev/tty || _rc=$?
   printf -v "$1" '%s' "$_l"
   return $_rc
 }

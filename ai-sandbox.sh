@@ -1,30 +1,14 @@
 #!/usr/bin/env bash
 # =============================================================================
-# ai-sandbox — run an AI tool inside bubblewrap, as described in YOUR config
-#              (installed as /usr/local/bin/ai-sandbox by root — preferred —
-#               or as ~/.local/bin/ai-sandbox by a user install)
+# ai-sandbox — run an AI tool inside bubblewrap, as your tools.conf says
 #
-#   ai-sandbox <tool> [args...]       start <tool> sandboxed. You rarely type
-#                                     this: the wrapper that replaced the
-#                                     original program (e.g. ~/.local/bin/claude)
-#                                     runs `ai-sandbox run [--via ORIG] <tool>`,
-#                                     so every caller is sandboxed.
-#                                     --via: which of the tool's wrapped
-#                                     programs was called (extra wrappers only)
+#   ai-sandbox <tool> [args...]   You rarely type this: the wrapper at the
+#                                 tool's original path runs `ai-sandbox run
+#                                 [--via ORIG] <tool>`, so every caller is sandboxed.
+#   Manage tools with: ai-sandbox-admin
 #
-#   Managing tools (add/remove/list/check): ai-sandbox-admin
-#
-# Config (per user, private, created from the defaults on first use):
-#   ~/.config/ai-sandbox/tools.conf    which tools, what each may see
-#   ~/.config/ai-sandbox/policy.conf   exec rules for aisup
-#   + any file named there (include = / policy = / secrets =), same folder
-#   It is never visible inside the sandbox, so a tool can't change its rules.
-#
-# Per-run knobs:
-#   AI_PROJECT=/path  use another project dir than tools.conf says
-#   AISUP=1           force the seccomp exec supervisor on
-#   AI_NEW_SESSION=0  stay attached to the terminal (see README: TIOCSTI)
-#   AI_DEBUG=1        print the final command
+# Config: ~/.config/ai-sandbox/ (never visible inside).
+# Knobs: AI_PROJECT=/dir  AISUP=1  AI_NEW_SESSION=0  AI_DEBUG=1  (see README)
 # =============================================================================
 set -euo pipefail
 
@@ -34,7 +18,8 @@ LIB_DIR=""      # written by install: the installed lib folder (empty = source f
 LIB=${LIB_DIR:-$HERE}
 # shellcheck source=lib.sh
 source "$LIB/lib.sh"      # also loads paths.conf: every name and folder (P_*)
-CONF_HINTS=0   # "shared with [x]" hints: add/sync show them, not every start
+CONF_CACHE=1   # the launcher never writes the config: read it once
+CONF_HINTS=0   # "shared with [x]" hints: add/list show them, not every start
 
 CONF=$P_USER_CONF
 TOOLS=$CONF/$P_TOOLS_FILE
@@ -92,14 +77,6 @@ run_nested() {   # run_nested [--via ORIG] <tool> [args...]
 }
 # `ai-sandbox run <tool>` (what wrappers call) == `ai-sandbox <tool>`
 if [[ ${1:-} == run ]]; then shift; fi
-# DEPRECATED: `ai-sandbox list` / `ai-sandbox check` still work, will be
-# removed in a future version: use `ai-sandbox-admin list|check`
-case ${1:-} in list|check)
-  echo "$P_NAME: '$1' is deprecated and will be removed in a future version; use: $P_ADMIN $1" >&2
-  ensure_conf "$CONF" "$LIB"
-  if [[ $1 == list ]]; then list_tools "$TOOLS"; exit 0; fi
-  AI_SANDBOX_BIN="$SELF" exec bash "$LIB/$P_CHECK_SCRIPT" ;;
-esac
 [[ -n ${1:-} && ${1:-} != -h && ${1:-} != --help ]] \
   || die "usage: $P_NAME <tool> [args...]   (manage tools: $P_ADMIN)"
 if inside_sandbox; then run_nested "$@"; fi
@@ -116,11 +93,10 @@ ensure_conf "$CONF" "$LIB"
 conf_owned() {        # conf_owned FILE -> dies unless FILE is yours, mode <= 755
   local owner mode
   read -r owner mode < <(stat -L -c '%u %a' "$1") || die "missing $1"
-  (( owner == $(id -u) && (8#$mode & 8#022) == 0 )) \
+  (( owner == UID && (8#$mode & 8#022) == 0 )) \
     || die "$1 must belong to you and not be group/world-writable (chmod 600 $1)"
 }
-CONF_FILES=$(conf_files "$TOOLS") || die "fix the include lines in $TOOLS"
-mapfile -t CONF_FILES <<<"$CONF_FILES"
+conf_read "$TOOLS" || die "fix the include lines in $TOOLS"
 for f in "${CONF_FILES[@]}" "$POLICY"; do conf_owned "$f"; done
 
 
@@ -215,7 +191,7 @@ BWRAP="$(command -v "$P_BWRAP")" || die "bubblewrap ($P_BWRAP) is not installed"
 if [[ $NAME != "$P_TEST_PROFILE" ]]; then
   act_mkdir "$P_RUNTIME_DIR" 700
   LOCK=$P_RUNTIME_DIR/$NAME$P_LOCK_SUFFIX
-  [[ -e $LOCK ]] || : >>"$LOCK"
+  [[ -e $LOCK ]] || act_write "$LOCK" 600 </dev/null   # logged: undo/purge remove it
   exec 9<"$LOCK"
   if ! flock -n 9; then
     msg="[$NAME] is already running — only one session at a time. Close it first."
@@ -255,10 +231,13 @@ PROTECT=("$CONF" "$(act_state_dir)" "$P_USER_LIB"
          "$P_USER_BIN/$P_NAME" "$P_USER_BIN/$P_ADMIN" "$P_USER_BIN/$P_UNDO" "${user_rc[@]}")
 if [[ -n $T_WRAPPED ]]; then PROTECT+=("$T_WRAPPED"); fi   # the wrapper at the original path
 # every OTHER tool's wrapper too (rw = ~/.local/bin would let this tool
-# overwrite them); grep is enough here, the config is already validated
+# overwrite them); a plain scan is enough here, the config is already validated
+conf_read "$TOOLS"
 while IFS= read -r w; do
-  PROTECT+=("$(expand_home "$(trim "$w")")")
-done < <(conf_cat "$TOOLS" | sed -n 's/#.*//; s/^[[:space:]]*wrapped[[:space:]]*=//p')
+  strip "${w%%#*}"; w=$REPLY
+  [[ $w == wrapped*=* ]] || continue
+  strip "${w#*=}"; home_of "$REPLY"; PROTECT+=("$REPLY")
+done <<<"$CONF_TEXT"
 exposes() {            # exposes PATH -> prints the protected path it contains
   local w=$1 p
   for p in "${PROTECT[@]}"; do

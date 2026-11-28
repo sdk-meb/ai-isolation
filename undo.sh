@@ -1,43 +1,18 @@
 #!/usr/bin/env bash
 # =============================================================================
-# ai-sandbox-undo — reverse what ai-sandbox / ai-sandbox-admin did, using the
-#                   action log they write
+# ai-sandbox-undo — reverse what ai-sandbox / ai-sandbox-admin did (from their log)
 #
 #   ai-sandbox-undo            what can still be undone: each run + its changes
 #   ai-sandbox-undo last       undo the newest run
 #   ai-sandbox-undo RUN        undo one run (id from the list)
 #   ai-sandbox-undo all        undo everything, newest first
-#   ai-sandbox-undo purge      after `all`: delete the log, backups, this tool,
-#                              aisup.log and the empty folders the sandbox
-#                              created — your home is then as before the install.
-#                              Before `all`: only frees space (drops the
-#                              backups of runs already undone)
+#   ai-sandbox-undo purge      after `all`: delete the log, backups and this tool
+#                              (before `all`: only drops backups of undone runs)
 #
-# Options (before the command):
-#   -n   dry run: only print what would happen
-#   -f   force: undo even what was changed again since (by you or an update);
-#        the current version is saved to backups/forced-* first
-#   -y   don't ask for confirmation
+#   -n  dry run    -f  undo even what changed since (saved first)    -y  don't ask
 #
-# Log: root -> /var/lib/ai-sandbox/actions.log
-#      user -> ~/.local/state/ai-sandbox/actions.log
-# A copy of this script stays next to the log (…/ai-sandbox/ai-sandbox-undo),
-# even after an uninstall or after undoing the install.
-#      AI_SANDBOX_STATE=/dir  reads another one
-#
-# Every change is checked before it is reversed: a file is only deleted or
-# restored if it still has the content the log recorded. Changed things are
-# skipped (and reported) unless -f is given. A non-empty folder is never
-# deleted, even with -f: it holds data that is not ours.
-#
-# Safe to stop and re-run: changes are logged BEFORE they are made, so a
-# script that stopped half-way left only logged changes; one that never
-# happened is recognised ("not done"). An undo that stopped half-way just
-# continues where it stopped when run again.
-#
-# It must still work after an uninstall removed everything else: so it reads
-# lib.sh + paths.conf (names and folders) from its OWN folder first, where
-# copies are kept next to the log, and only then from the installed lib.
+# Only things that still look as logged are reversed; non-empty folders are kept.
+# A copy stays next to the log (~/.local/state/ai-sandbox/), even after uninstall.
 # =============================================================================
 set -euo pipefail
 
@@ -49,33 +24,24 @@ else echo "undo: lib.sh not found next to $0 or in '$LIB_DIR'" >&2; exit 1; fi
 
 die()  { echo "$P_UNDO: $*" >&2; exit 1; }
 warn() { echo "$P_UNDO: warning: $*" >&2; }
-# deprecated OLD NEW -> warn once; the old form still works until it is removed
-deprecated() { echo "$P_UNDO: '$1' is deprecated and will be removed in a future version; use: $2" >&2; }
 
 if (( EUID == 0 )); then STATE=$P_SYSTEM_STATE
 else STATE=$P_USER_STATE; fi
 STATE=${AI_SANDBOX_STATE:-$STATE}
 LOG=$STATE/$P_LOG_FILE
 
+usage() { awk 'NR > 2 && /^# =+$/ { exit } NR > 2' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+
 DRY=0 FORCE=0 YES=0
 while [[ ${1:-} == -* ]]; do
   case $1 in
     -n) DRY=1 ;; -f) FORCE=1 ;; -y) YES=1 ;;
     -nf|-fn) DRY=1 FORCE=1 ;; -fy|-yf) FORCE=1 YES=1 ;;
-    *) die "unknown option $1" ;;
+    -h|--help) usage ;;
+    *) die "unknown option $1 (see: $P_UNDO -h)" ;;
   esac
   shift
 done
-
-usage() { sed -n '3,22p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
-
-hash_of() {             # same format as act_hash in lib.sh
-  if   [[ -L $1 ]]; then printf 'link:%s' "$(readlink "$1")"
-  elif [[ -d $1 ]]; then printf dir
-  elif [[ -e $1 ]]; then { sha256sum < "$1" | cut -c1-64; } 2>/dev/null || printf '?'
-  else printf none
-  fi
-}
 exists() { [[ -e $1 || -L $1 ]]; }
 same() {                # same BACKUP PATH -> 0 if PATH has exactly the backup's content
   if [[ -L $1 || -L $2 ]]; then [[ -L $1 && -L $2 && $(readlink "$1") == "$(readlink "$2")" ]]
@@ -188,20 +154,20 @@ undo_one() {            # undo_one PRIV OP A B C
 
     new)
       if ! exists "$a"; then echo "  gone:     $a"; return 0; fi
-      if [[ $(hash_of "$a") != "$h" ]] && (( ! FORCE )); then
+      if [[ $(act_hash "$a") != "$h" ]] && (( ! FORCE )); then
         warn "$a changed since it was created — skipped (-f to delete anyway)"; return 1
       fi
-      if [[ $(hash_of "$a") != "$h" ]]; then save_current "$a" || { fail "saving $a"; return 1; }; fi
+      if [[ $(act_hash "$a") != "$h" ]]; then save_current "$a" || { fail "saving $a"; return 1; }; fi
       (( DRY )) || "${P[@]}" rm -rf "$a" || { fail "rm $a"; return 1; }
       echo "  deleted:  $a" ;;
 
     replace)
       exists "$b" || { warn "backup of $a is gone ($b) — skipped"; return 1; }
       if exists "$a" && same "$b" "$a"; then echo "  same:     $a has its old content (never replaced, or already restored)"; return 0; fi
-      if exists "$a" && [[ $(hash_of "$a") != "$h" ]] && (( ! FORCE )); then
+      if exists "$a" && [[ $(act_hash "$a") != "$h" ]] && (( ! FORCE )); then
         warn "$a changed since — skipped (-f to restore the old one anyway)"; return 1
       fi
-      if exists "$a" && [[ $(hash_of "$a") != "$h" ]]; then save_current "$a" || { fail "saving $a"; return 1; }; fi
+      if exists "$a" && [[ $(act_hash "$a") != "$h" ]]; then save_current "$a" || { fail "saving $a"; return 1; }; fi
       (( DRY )) || restore "$b" "$a" || { fail "restore $a"; return 1; }
       echo "  restored: $a" ;;
 
@@ -251,11 +217,7 @@ undo_one() {            # undo_one PRIV OP A B C
       if (( ! DRY )); then
         local t=$a$P_UNDO_TMP_SUFFIX total last
         total=$(wc -l < "$a"); last=$(grep -nxF -- "$b" "$a" | tail -1 | cut -d: -f1)
-        awk -v m="$b" '{ L[NR] = $0 } END {
-            for (i = 1; i <= NR; i++)
-              if (L[i] == m) { if (i > 1 && L[i-1] == "") D[i-1] = 1; D[i] = 1; D[i+1] = 1; i++ }
-            for (i = 1; i <= NR; i++) if (!(i in D)) print L[i]
-          }' "$a" | { if [[ $h == nonl && $((last + 1)) -ge $total ]]; then head -c -1; else cat; fi; } \
+        unhook "$a" "$b" | { if [[ $h == nonl && $((last + 1)) -ge $total ]]; then head -c -1; else cat; fi; } \
           | "${P[@]}" tee "$t" >/dev/null || { "${P[@]}" rm -f "$t"; fail "hook in $a"; return 1; }
         "${P[@]}" chmod --reference="$a" "$t" && "${P[@]}" mv -fT "$t" "$a" || { fail "hook in $a"; return 1; }
       fi
@@ -311,33 +273,11 @@ show_run() {
   done
 }
 
-# tty_read VAR: read one line from the keyboard, one key at a time, so it
-# ends on Enter whatever the terminal sends: \n, or a bare \r (^M) when a
-# crashed TUI left the terminal without CR->NL. Backspace works.
-tty_read() {
-  local _c _l="" _rc=0
-  while :; do
-    IFS= read -rsn1 _c </dev/tty || { _rc=1; break; }
-    case $_c in
-      ""|$'\n'|$'\r') break ;;
-      $'\177'|$'\b') if [[ -n $_l ]]; then _l=${_l%?}; printf '\b \b' >/dev/tty; fi ;;
-      $'\003') _rc=130; break ;;
-      *) _l+=$_c; printf '%s' "$_c" >/dev/tty ;;
-    esac
-  done
-  printf '\n' >/dev/tty
-  printf -v "$1" '%s' "$_l"
-  return $_rc
-}
-
 confirm() {
   (( YES || DRY )) && return 0
   local a=""
-  # only the tty check is silenced: read -p prints its prompt on stderr, so
-  # hiding stderr around read would hide the question and look like a hang
   { : </dev/tty; } 2>/dev/null || die "no terminal to confirm: use -y"
-  printf '%s [y/N] ' "$1" >/dev/tty
-  tty_read a || true
+  tty_read a "$1 [y/N] " || true
   [[ $a == [yY]* ]]
 }
 
@@ -361,15 +301,11 @@ do_undo() {             # do_undo RUN...
   (( DRY )) || echo "Done."
 }
 
-cmd_prune() {          # cmd_prune [DAYS] -> drop the backups of runs that are fully undone
-  local days=${1:-} cut="" run s freed=0
+prune() {               # drop the backups of runs that are fully undone
+  local run s freed=0
   local -a F
-  if [[ -n $days ]]; then    # DEPRECATED: DAYS (only reachable through `prune DAYS`)
-    [[ $days =~ ^[0-9]+$ ]] || die "DAYS must be a number"
-    cut=$(date -d "-$days days" +%Y%m%d-%H%M%S)
-  fi
   for run in "${RUNS[@]}"; do
-    if (( $(open_count "$run") > 0 )) && [[ -z $cut || ! $run < $cut ]]; then continue; fi
+    (( $(open_count "$run") == 0 )) || continue
     for ((s = 1; s <= ${R_N[$run]}; s++)); do
       IFS=$'\t' read -ra F <<<"${LINE[$run:$s]}"
       case ${F[3]} in replace|remove) ;; *) continue ;; esac
@@ -381,7 +317,6 @@ cmd_prune() {          # cmd_prune [DAYS] -> drop the backups of runs that are f
     done
   done
   echo "$freed backup(s) removed."
-  [[ -z $days ]] || echo "Runs older than $days days can no longer restore the files they overwrote or deleted."
 }
 
 cmd_purge() {
@@ -391,7 +326,7 @@ cmd_purge() {
   if (( n && ! FORCE )); then
     echo "$n change(s) are not undone yet, so only the backups of undone runs go."
     echo "(Full purge: '$P_UNDO all' first, or -f to forget them.)"
-    cmd_prune; return
+    prune; return
   fi
   # empty folders the sandbox created (their mkdir was undone or kept as "not
   # ours"), and the parents of the state folder itself
@@ -424,8 +359,7 @@ cmd_purge() {
 # -----------------------------------------------------------------------------
 cmd=${1:-}; shift || true
 case $cmd in
-  ""|list)
-    [[ $cmd != list ]] || deprecated list "$P_UNDO"
+  "")
     load
     found=0
     while IFS= read -r run; do
@@ -443,16 +377,6 @@ case $cmd in
     do_undo "${todo[@]}"
     ;;
   purge) load; cmd_purge ;;
-  # --- DEPRECATED: still work, will be removed in a future version ---
-  run)   deprecated "run RUN" "$P_UNDO RUN"
-         load; [[ -n ${1:-} ]] || usage; r=$(pick_run "$1") || exit 1; do_undo "$r" ;;
-  show)  deprecated show "$P_UNDO (lists every run with its changes)"
-         load; r=$(pick_run "${1:-last}") || exit 1; show_run "$r" ;;
-  log)   deprecated log "cat $LOG"
-         [[ -f $LOG ]] || die "no log at $LOG"; cat "$LOG" ;;
-  prune) deprecated "prune [DAYS]" "$P_UNDO purge (before 'all' it only frees backups)"
-         load; cmd_prune "${1:-}" ;;
-  # ------------------------------------------------------------------
-  -h|--help|help) usage ;;
+  help) usage ;;
   *)    load; r=$(pick_run "$cmd") || exit 1; do_undo "$r" ;;   # a RUN id
 esac
