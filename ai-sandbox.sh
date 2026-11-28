@@ -17,6 +17,7 @@
 # Config (per user, private, created from the defaults on first use):
 #   ~/.config/ai-sandbox/tools.conf    which tools, what each may see
 #   ~/.config/ai-sandbox/policy.conf   exec rules for aisup
+#   + any file named there (include = / policy = / secrets =), same folder
 #   It is never visible inside the sandbox, so a tool can't change its rules.
 #
 # Per-run knobs:
@@ -110,12 +111,17 @@ act_begin "$P_NAME $*"
 # First use: copy the default config into the user's home.
 ensure_conf "$CONF" "$LIB"
 
-# The config must be yours and writable by nobody else.
-for f in "$TOOLS" "$POLICY"; do
-  read -r owner mode < <(stat -c '%u %a' "$f") || die "missing $f"
+# The config must be yours and writable by nobody else: tools.conf, the files
+# it includes, policy.conf (a tool's own policy/secrets file: checked below).
+conf_owned() {        # conf_owned FILE -> dies unless FILE is yours, mode <= 755
+  local owner mode
+  read -r owner mode < <(stat -L -c '%u %a' "$1") || die "missing $1"
   (( owner == $(id -u) && (8#$mode & 8#022) == 0 )) \
-    || die "$f must belong to you and not be group/world-writable (chmod 600 $f)"
-done
+    || die "$1 must belong to you and not be group/world-writable (chmod 600 $1)"
+}
+CONF_FILES=$(conf_files "$TOOLS") || die "fix the include lines in $TOOLS"
+mapfile -t CONF_FILES <<<"$CONF_FILES"
+for f in "${CONF_FILES[@]}" "$POLICY"; do conf_owned "$f"; done
 
 
 # =============================================================================
@@ -146,6 +152,9 @@ if [[ -n $VIA ]]; then
 fi
 
 [[ $T_EXEC == /* ]] || die "[$NAME] exec must be an absolute path or start with ~/"
+
+# its own exec rules (policy = FILE): used INSTEAD of policy.conf
+if [[ -n $T_POLICY ]]; then conf_owned "$T_POLICY"; POLICY=$T_POLICY; fi
 
 # runs = B C ...: this tool starts those sandboxed tools (vscode -> copilot,
 # a CLI -> a GUI app). They run inside THIS sandbox (see section 3), so it
@@ -249,7 +258,7 @@ if [[ -n $T_WRAPPED ]]; then PROTECT+=("$T_WRAPPED"); fi   # the wrapper at the 
 # overwrite them); grep is enough here, the config is already validated
 while IFS= read -r w; do
   PROTECT+=("$(expand_home "$(trim "$w")")")
-done < <(sed -n 's/#.*//; s/^[[:space:]]*wrapped[[:space:]]*=//p' "$TOOLS")
+done < <(conf_cat "$TOOLS" | sed -n 's/#.*//; s/^[[:space:]]*wrapped[[:space:]]*=//p')
 exposes() {            # exposes PATH -> prints the protected path it contains
   local w=$1 p
   for p in "${PROTECT[@]}"; do
@@ -263,7 +272,7 @@ done
 
 # --- never expose well-known secrets, whatever tools.conf says ---------------
 # The list is <lib>/<secrets-list> (root-owned in a root install, never visible inside).
-secrets_load "$LIB"     # built-in list + the admin's and your secrets.conf, or die
+secrets_load "$LIB" "$T_SECRETS"   # built-in list + the admin's + yours (or the tool's own), or die
 for w in "$PROJECT" "${T_RW[@]}" "${T_RWFILE[@]}" "${T_RO[@]}"; do
   if s=$(touches_secret "$w"); then die "[$NAME] '$w' would expose $s inside the sandbox — refusing"; fi
 done

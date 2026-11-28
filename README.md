@@ -140,7 +140,7 @@ That is its only job. Everything else is in `ai-sandbox-admin`.
 | `uninstall` | root → system install; user → user install | Remove the programs. A user uninstall also runs `remove --all` and asks before deleting `~/.config/ai-sandbox`. Before a root uninstall, users should run `remove --all`. |
 | `add [name]` | you | Interactive add (see below). |
 | `remove <name>` | you | Put the real program back (and remove a dpkg diversion), then delete the tool's section. Logged, so `ai-sandbox-undo last` brings it back. Its data is kept. |
-| `update [name]` | you | Change a tool you already added from a menu, without editing `tools.conf`: project, type, add/remove `rw` / `ro` / `rw-file` paths (secrets are refused), args, `env-pass`, aisup, `runs`. Shows the diff, checks it like `add` does, and asks before saving. Logged: `ai-sandbox-undo last` reverses it. The programs (`exec`/`wrapped`) are changed with `remove` + `add`. |
+| `update [name]` | you | Change a tool you already added from a menu, without editing `tools.conf`: project, type, add/remove `rw` / `ro` / `rw-file` paths (secrets are refused), args, `env-pass`, aisup, `runs`, its own `policy` / `secrets` file. Shows the diff, checks it like `add` does, and asks before saving. Logged: `ai-sandbox-undo last` reverses it. The programs (`exec`/`wrapped`) are changed with `remove` + `add`. |
 | `update secrets` | root or you | Same, for the secrets rules: add a `deny`, un-hide a built-in entry with `allow`, or remove a rule. As root it edits `/etc/ai-sandbox/secrets.conf`; as you, `~/.config/ai-sandbox/secrets.conf` (root install: `deny` only). A rule it can't parse is refused before saving. |
 | `remove --all` | you | Put every real program back. The config is kept. |
 | `list` | you | Shows every tool, what it may see (project, `rw`, `ro`, `runs`, aisup) and its status: `boxed` (sandboxed), `not-synced` (in `tools.conf`, not wrapped yet: runs unsandboxed), `replaced` (an update wrote over the wrapper), `orphan` (real program gone), `missing` (not installed), `removed` (taken out with `remove`; shows the `ai-sandbox-undo` id to bring it back). Then offers to wrap the `not-synced`/`replaced` ones (sudo for root-owned folders). Changes nothing unless you say yes. Run it after editing `tools.conf` by hand. |
@@ -197,6 +197,8 @@ exec-allow = /usr/share/x/*       # extra aisup allow rule                (repea
 exec-newest = ~/.local/share/claude/versions/*   # run the newest version found there
 aisup = no                        # yes = run under the exec supervisor
 runs = copilot                    # other sandboxed tools it starts (see below)
+policy = policy-claude.conf       # its own exec rules, INSTEAD of policy.conf   (optional)
+secrets = secrets-claude.conf     # its own secrets rules, INSTEAD of secrets.conf (optional)
 ```
 
 - `#` starts a comment anywhere on a line.
@@ -222,6 +224,21 @@ runs = copilot                    # other sandboxed tools it starts (see below)
   ```
 - **Several tools may use the same files** (`[code]` and `[copilot]` both `rw = ~/.copilot`). That is allowed. `add` and `list` print `hint: [x] '~/.copilot' is shared with [y]: both tools see it`; the launcher says nothing.
 - **One session per tool.** If a tool is already running in its sandbox, starting it again is refused (`[x] is already running — only one session at a time`; with no terminal, a `zenity` warning). Two sandboxes of one tool share its files but not their PIDs, so e.g. an Electron app's single-instance lock breaks and both windows die. The lock is `<runtime-dir>/<tool>.lock`, held until the last process of the session ends. A tool started inside another tool's sandbox (`runs =`, nested calls) doesn't take it.
+- **Config files per tool.** By default every tool uses the three shared files: `tools.conf`, `policy.conf` and `secrets.conf`. Two optional lines in a `[section]` give one tool its own files:
+  - **`policy = FILE`**: that tool's aisup rules. They are used **instead of** `policy.conf`; the shared file is ignored for that tool. The launcher still puts `allow <bwrap>`, `allow <its exec>` and its `exec-allow` lines first.
+  - **`secrets = FILE`**: that tool's secrets rules, used **instead of** your `~/.config/ai-sandbox/secrets.conf`. The built-in `secrets.list` and the admin's `/etc/ai-sandbox/secrets.conf` always apply too, so a tool's own file can't un-hide what those hide. Same rules as your `secrets.conf`: `deny` and `allow` in a user install, `deny` only in a root install.
+  - **`include = FILE`**, above the first `[section]` of `tools.conf`, reads more `[sections]` from FILE (repeatable, and an included file may include others). Those tools are global and shared exactly as if they were written in `tools.conf`. A `[name]` may be defined only once across all the files. `remove` and `update` edit the file that holds the section; `add` appends to `tools.conf`.
+  ```ini
+  include = tools-gui.conf        # at the top of tools.conf
+
+  [copilot]
+  wrapped = ~/.local/bin/copilot
+  exec = ~/.local/bin/.ai-real-copilot
+  rw = ~/.copilot
+  aisup = yes
+  policy = policy-copilot.conf    # stricter exec rules for this tool only
+  ```
+  Every FILE is a **file name in `~/.config/ai-sandbox/`** (sub-folders ok; no `/`, `~` or `..`, and a symlink may not point out of the folder). So, like `tools.conf`, it is never visible inside a sandbox and can't be made writable by `rw`. It must exist, belong to you, and not be group/world-writable. Otherwise the tool shows as `broken` in `list` and won't start. `update <name>` can set `policy` and `secrets` and offers to create the file as a copy of the shared one. A tool started through `runs =` runs inside the caller's sandbox, so the **caller's** policy and secrets apply.
 - `desktop =` (old design) is ignored.
 
 The default tools:
@@ -296,7 +313,7 @@ ai-sandbox ─► aisup (outside the sandbox, supervisor)
                                                             ask   → zenity dialog (60 s → deny)
 ```
 
-- **Rules for a run.** The launcher puts `allow <bwrap> *`, `allow <tool's exec>*` and the tool's `exec-allow` lines first, then appends `~/.config/ai-sandbox/policy.conf`.
+- **Rules for a run.** The launcher puts `allow <bwrap> *`, `allow <tool's exec>*` and the tool's `exec-allow` lines first, then appends `~/.config/ai-sandbox/policy.conf`, or the tool's own `policy = FILE` in its place.
 - **Matching.** Each line is `allow|deny|ask <glob>`, matched against `"/abs/path arg1 arg2 …"`. The first match wins, and `default <action>` applies at the end. `*` also matches `/`.
 - **Default `policy.conf`:**
   - Allows `/proc/self/exe` (Electron helpers) and normal system programs.

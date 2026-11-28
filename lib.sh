@@ -105,40 +105,123 @@ tildify() {
   fi
 }
 
-# conf_tools FILE  ->  prints every [section] name, one per line
+# =============================================================================
+# Extra config files, named in tools.conf. All of them live in YOUR config
+# folder (P_USER_CONF): private, never visible inside a sandbox, protected
+# from rw like tools.conf itself.
+#   include = FILE   (above the first [section]) more [sections] from FILE,
+#                    shared by everything exactly like tools.conf
+#   policy  = FILE   (in a [section]) this tool's exec rules, INSTEAD of policy.conf
+#   secrets = FILE   (in a [section]) this tool's secrets rules, INSTEAD of your
+#                    secrets.conf (the built-in list and the admin's stay)
+# =============================================================================
+# conf_ref NAME  ->  the full path of config file NAME, or an error message
+#   (status 1). NAME = a file name in the config folder (sub-folders ok);
+#   no "/", "~", ".." or a symlink pointing out of the folder.
+conf_ref() {
+  local n=$1 base p
+  base=$(readlink -m -- "$P_USER_CONF")
+  if [[ -z $n || $n == /* || $n == "~"* || /$n/ == */../* || /$n/ == */./* ]]; then
+    echo "'$n': use a file name in $(_show "$base") (no /, ~ or ..)"; return 1
+  fi
+  p=$(readlink -m -- "$base/$n")
+  [[ $p == "$base"/* ]] || { echo "'$n' points out of $(_show "$base")"; return 1; }
+  [[ -f $p ]] || { echo "'$n': no such file in $(_show "$base")"; return 1; }
+  printf '%s' "$p"
+}
+
+# conf_files FILE  ->  FILE, then every file it includes (recursively, each
+# once), one per line. Status 1 + message on stderr if an include is wrong.
+conf_files() {
+  local -A seen=()
+  _conf_files() {
+    local f=$1 line key p section=no
+    [[ -z ${seen[$f]:-} ]] || return 0
+    seen[$f]=1
+    printf '%s\n' "$f"
+    [[ -f $f ]] || return 0
+    local -a inc=()
+    while IFS= read -r line || [[ -n $line ]]; do
+      line=$(trim "${line%%#*}")
+      [[ -n $line ]] || continue
+      if [[ $line =~ ^\[([A-Za-z0-9_-]+)\]$ ]]; then section=yes; continue; fi
+      key=$(trim "${line%%=*}")
+      [[ $line == *=* && $key == include ]] || continue
+      if [[ $section == yes ]]; then
+        echo "$(basename "$f"): 'include' must be above the first [section]" >&2; return 1
+      fi
+      p=$(conf_ref "$(trim "${line#*=}")") || { echo "$(basename "$f"): include $p" >&2; return 1; }
+      inc+=("$p")
+    done < "$f"
+    for p in "${inc[@]}"; do _conf_files "$(readlink -m -- "$p")" || return 1; done
+  }
+  _conf_files "$(readlink -m -- "$1")"
+}
+
+# conf_cat FILE  ->  FILE and its includes, each preceded by a line
+# "@file PATH" (a new file: no section is open). Nothing if an include is wrong.
+conf_cat() {
+  local f files
+  files=$(conf_files "$1") || return 1
+  while IFS= read -r f; do
+    printf '@file %s\n' "$f"
+    [[ ! -f $f ]] || cat -- "$f"
+    echo
+  done <<<"$files"
+}
+
+# conf_file_of FILE NAME  ->  the file (FILE or one it includes) holding [NAME]
+conf_file_of() {
+  awk -v sec="[$2]" '
+    /^@file / { f = substr($0, 7); next }
+    { t = $0; sub(/#.*/, "", t); gsub(/^[ \t]+|[ \t]+$/, "", t) }
+    t == sec { print f; exit }' < <(conf_cat "$1")
+}
+
+# conf_tools FILE  ->  prints every [section] name (FILE and its includes), one per line
 conf_tools() {
-  sed -n 's/^[[:space:]]*\[\([A-Za-z0-9_-]*\)\][[:space:]]*$/\1/p' "$1"
+  conf_cat "$1" | sed -n 's/^[[:space:]]*\[\([A-Za-z0-9_-]*\)\][[:space:]]*$/\1/p'
 }
 
 # conf_load FILE NAME  ->  fills the T_* variables from section [NAME]
 #   returns 0 = found, 1 = no such section, 2 = syntax error
 conf_load() {
-  local file=$1 want=$2 line key val section="" found=1
+  local file=$1 want=$2 line key val section="" found=1 cur where="" files
+  cur=$(basename "$file")
   local -a words
 
   # defaults
   # exec/wrapped may repeat (several programs of one tool), paired in order:
   # T_EXECS[i] is the real program behind the wrapper at T_WRAPS[i].
   # T_EXEC/T_WRAPPED = the first pair (the main program).
-  T_EXEC="" T_TYPE=cli T_PROJECT=cwd T_AISUP=no T_WRAPPED="" T_EXECNEWEST=""
+  T_EXEC="" T_TYPE=cli T_PROJECT=cwd T_AISUP=no T_WRAPPED="" T_EXECNEWEST="" T_POLICY="" T_SECRETS=""
   T_EXECS=() T_WRAPS=() T_RUNS=() T_ARGS=() T_RO=() T_RW=() T_RWFILE=() T_ENVSET=() T_ENVPASS=() T_EXECALLOW=() T_DESKTOP=()
 
+  files=$(conf_files "$file") || return 2          # a wrong include: syntax error
   while IFS= read -r line || [[ -n $line ]]; do
+    if [[ $line == "@file "* ]]; then cur=$(basename "${line#@file }"); section=""; continue; fi
     line=$(trim "${line%%#*}")                     # drop comments + spaces
     [[ -z $line ]] && continue
 
     if [[ $line =~ ^\[([A-Za-z0-9_-]+)\]$ ]]; then  # [section]
       section=${BASH_REMATCH[1]}
-      if [[ $section == "$want" ]]; then found=0; fi
+      if [[ $section == "$want" ]]; then
+        if (( found == 0 )); then echo "[$want] is defined twice ($where and $cur)" >&2; return 2; fi
+        found=0 where=$cur
+      fi
       continue
     fi
     [[ $section == "$want" ]] || continue
 
-    if [[ $line != *=* ]]; then echo "$(basename "$file") [$want]: bad line: $line" >&2; return 2; fi
+    if [[ $line != *=* ]]; then echo "$cur [$want]: bad line: $line" >&2; return 2; fi
     key=$(trim "${line%%=*}")
     val=$(expand_home "$(trim "${line#*=}")")
 
     case $key in
+      policy|secrets)
+        val=$(conf_ref "$(trim "${line#*=}")") || { echo "$cur [$want]: $key $val" >&2; return 2; }
+        if [[ $key == policy ]]; then T_POLICY=$val; else T_SECRETS=$val; fi ;;
+      include)    echo "$cur [$want]: 'include' must be above the first [section]" >&2; return 2 ;;
       exec)       T_EXECS+=("$val"); [[ -n $T_EXEC ]] || T_EXEC=$val ;;
       type)       T_TYPE=$val ;;
       project)    T_PROJECT=$val ;;
@@ -154,11 +237,11 @@ conf_load() {
       exec-allow) T_EXECALLOW+=("$val") ;;
       runs)       read -ra words <<<"$val"; T_RUNS+=("${words[@]}") ;;
       desktop)    T_DESKTOP+=("$val") ;;
-      *) echo "$(basename "$file") [$want]: unknown key '$key'" >&2; return 2 ;;
+      *) echo "$cur [$want]: unknown key '$key'" >&2; return 2 ;;
     esac
-  done < "$file"
+  done < <(conf_cat "$file")
   if (( found == 0 && (${#T_EXECS[@]} > 1 || ${#T_WRAPS[@]} > 1) && ${#T_EXECS[@]} != ${#T_WRAPS[@]} )); then
-    echo "$(basename "$file") [$want]: ${#T_EXECS[@]} 'exec' but ${#T_WRAPS[@]} 'wrapped' lines — each wrapped program needs its own exec" >&2
+    echo "$where [$want]: ${#T_EXECS[@]} 'exec' but ${#T_WRAPS[@]} 'wrapped' lines — each wrapped program needs its own exec" >&2
     return 2
   fi
   if (( found == 0 )); then conf_shared_hints "$file" "$want"; fi
@@ -234,11 +317,14 @@ secrets_parse() {
   done < "$file"
 }
 
-# secrets_load LIBDIR  ->  fills SECRETS (global array), or dies.
+# secrets_load LIBDIR [USERFILE]  ->  fills SECRETS (global array), or dies.
+# USERFILE = a tool's own `secrets = FILE`, used INSTEAD of your secrets.conf
+# (same rules: root install = 'deny' only). The built-in list and the admin's
+# file always apply.
 # STRICT (only root may own the files) for a root install; a user install or
 # the source folder may also be owned by you (and so is NOT protected).
 secrets_load() {
-  local lib=$1 strict=no why
+  local lib=$1 user=${2:-$SECRETS_USER_CONF} strict=no why
   [[ $(readlink -m -- "$lib") == "$SECRETS_ROOT_LIB" ]] && strict=yes
   SECRETS=()
   local list=$lib/$P_SECRETS_LIST
@@ -247,14 +333,14 @@ secrets_load() {
   secrets_parse "$list" deny || die "refusing to start: fix $list"
   (( ${#SECRETS[@]} )) || die "refusing to start: $list has no 'deny' lines"
   # yours first, the admin's last: /etc has the final word
-  if [[ -e $SECRETS_USER_CONF || -L $SECRETS_USER_CONF ]]; then
-    why=$(secrets_file_safe "$SECRETS_USER_CONF" no) \
-      || die "refusing to start: $SECRETS_USER_CONF can't be trusted: $why (chmod 600 it)"
+  if [[ -e $user || -L $user ]]; then
+    why=$(secrets_file_safe "$user" no) \
+      || die "refusing to start: $user can't be trusted: $why (chmod 600 it)"
     if [[ $strict == yes ]]; then
-      secrets_parse "$SECRETS_USER_CONF" deny \
-        || die "refusing to start: fix $SECRETS_USER_CONF (root install: it may only add 'deny' lines; exceptions go in $SECRETS_CONF)"
+      secrets_parse "$user" deny \
+        || die "refusing to start: fix $user (root install: it may only add 'deny' lines; exceptions go in $SECRETS_CONF)"
     else
-      secrets_parse "$SECRETS_USER_CONF" "deny allow" || die "refusing to start: fix $SECRETS_USER_CONF"
+      secrets_parse "$user" "deny allow" || die "refusing to start: fix $user"
     fi
   fi
   if [[ -e $SECRETS_CONF || -L $SECRETS_CONF ]]; then
@@ -310,6 +396,7 @@ touches_secret() {     # touches_secret PATH -> prints the secret it would expos
 conf_data_paths() {
   local line key section=""
   while IFS= read -r line || [[ -n $line ]]; do
+    if [[ $line == "@file "* ]]; then section=""; continue; fi
     line=$(trim "${line%%#*}")
     [[ -z $line ]] && continue
     if [[ $line =~ ^\[([A-Za-z0-9_-]+)\]$ ]]; then section=${BASH_REMATCH[1]}; continue; fi
@@ -318,7 +405,7 @@ conf_data_paths() {
     case $key in
       rw|rw-file|ro) printf '%s\t%s\n' "$section" "$(expand_home "$(trim "${line#*=}")")" ;;
     esac
-  done < "$1"
+  done < <(conf_cat "$1")
 }
 
 # conf_shared_hints FILE NAME  ->  several tools may use the same files (e.g.
@@ -451,6 +538,8 @@ list_tools() {
     for r in "${T_RO[@]}";     do see+=("ro $(_show "$r")"); done
     (( ${#T_RUNS[@]} )) && see+=("runs ${T_RUNS[*]}")
     [[ $T_AISUP != yes ]] || see+=("aisup")
+    [[ -z $T_POLICY ]]  || see+=("policy $(basename "$T_POLICY")")
+    [[ -z $T_SECRETS ]] || see+=("secrets $(basename "$T_SECRETS")")
     local line="" x
     for x in "${see[@]}"; do
       if (( ${#line} + ${#x} > 60 )) && [[ -n $line ]]; then printf '  %.30s%s\n' "$pad" "$line"; line=""; fi
@@ -471,7 +560,7 @@ list_tools() {
   [[ -z ${used[orphan]:-} ]]     || echo "  orphan      real program gone (package removed?): $P_ADMIN remove <tool>"
   [[ -z ${used[missing]:-} ]]    || echo "  missing     the program is not installed"
   [[ -z ${used[removed]:-} ]]    || echo "  removed     taken out with '$P_ADMIN remove' (its data is kept)"
-  [[ -z ${used[broken]:-} ]]     || echo "  broken      syntax error in $P_TOOLS_FILE"
+  [[ -z ${used[broken]:-} ]]     || echo "  broken      error in $P_TOOLS_FILE or a file it names (include, policy, secrets)"
   return 0
 }
 

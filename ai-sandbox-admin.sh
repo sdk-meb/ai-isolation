@@ -353,6 +353,8 @@ cmd_list() {
   if (( EUID != 0 )) && runner >/dev/null; then ensure_conf "$CONF" "$(installed_lib)"; fi
   [[ -f $TOOLS ]] || { echo "no tools yet ($TOOLS): $P_ADMIN add"; return 0; }
   echo "Config:  $(_show "$TOOLS")   (also $P_POLICY_FILE, $P_SECRETS_CONF there)"
+  local inc; inc=$(conf_files "$TOOLS" | tail -n +2 | while IFS= read -r f; do printf ' %s' "$(basename "$f")"; done) || true
+  [[ -z $inc ]] || echo "Includes:$inc"
   echo
   list_tools "$TOOLS"
   # offer to fix what can be fixed (as your user, once installed)
@@ -936,15 +938,17 @@ cmd_remove() {
   conf_tools "$TOOLS" | grep -qx -- "$name" || die "'$name' is not configured"
   # rename mode: put the real program back first
   conf_load "$TOOLS" "$name" || true
-  local i
+  local i tf
+  tf=$(conf_file_of "$TOOLS" "$name"); [[ -n $tf ]] || tf=$TOOLS   # tools.conf or an include
   for i in "${!T_WRAPS[@]}"; do unwrap_original "$name" "${T_WRAPS[i]}" "${T_EXECS[i]}"; done
   # keep every line except those from "[name]" up to the next "[section]"
-  act_write "$TOOLS" keep < <(awk -v sec="[$name]" '
+  act_write "$tf" keep < <(awk -v sec="[$name]" '
     { t = $0; gsub(/^[ \t]+|[ \t]+$/, "", t) }
     t ~ /^\[.*\]$/ { skip = (t == sec) }
     !skip
-  ' "$TOOLS")
-  echo "removed [$name] (undo: $P_UNDO last)"
+  ' "$tf")
+  echo "removed [$name] from $(_show "$tf") (undo: $P_UNDO last)"
+  [[ -z $T_POLICY$T_SECRETS ]] || echo "Its own files are kept: ${T_POLICY:+$(_show "$T_POLICY") }${T_SECRETS:+$(_show "$T_SECRETS")}"
   echo "Its data is untouched; '$name' now runs unsandboxed again."
 }
 
@@ -1002,11 +1006,12 @@ sec_show() {     # the section's settings, without comments and blank lines
 }
 
 update_tool() {
-  local name=$1 s e l x p ans key tmp
+  local name=$1 s e l x p ans key tmp TF
   conf_tools "$TOOLS" | grep -qx -- "$name" || die "'$name' is not configured (add it with: $P_ADMIN add)"
-  read -r s e < <(sec_bounds "$TOOLS" "$name")
+  TF=$(conf_file_of "$TOOLS" "$name"); [[ -n $TF ]] || TF=$TOOLS   # tools.conf or an include
+  read -r s e < <(sec_bounds "$TF" "$name")
   local -a SEC=() before=() idx=() items=()
-  mapfile -t SEC < <(sed -n "$((s + 1)),${e}p" "$TOOLS")
+  mapfile -t SEC < <(sed -n "$((s + 1)),${e}p" "$TF")
   before=("${SEC[@]}")
   secrets_load "$(installed_lib)"
 
@@ -1024,6 +1029,8 @@ update_tool() {
       "env variables passed in           (now: $(sec_all env-pass || echo -))" \
       "aisup: ask before unknown programs (now: $(sec_all aisup || echo no))" \
       "other sandboxed tools it may run  (now: $(sec_all runs || echo -))" \
+      "its own policy file               (now: $(sec_all policy || echo "$P_POLICY_FILE, the shared one"))" \
+      "its own secrets file              (now: $(sec_all secrets || echo "$P_SECRETS_CONF, the shared one"))" \
       "save" \
       "quit without saving"
     case $CHOICE_I in
@@ -1090,18 +1097,32 @@ update_tool() {
          done
          [[ $ok == yes ]] || continue
          sec_set runs "$(trim "$x")" ;;
-      8) if [[ "${SEC[*]}" == "${before[*]}" && ${#SEC[@]} == "${#before[@]}" ]]; then
+      8|9) if (( CHOICE_I == 8 )); then key=policy l=$P_POLICY_FILE; else key=secrets l=$P_SECRETS_CONF; fi
+         x=$(ask "File in $(_show "$CONF") for its $key, used INSTEAD of the shared $l ('-' = the shared one)" \
+                 "$(sec_all "$key" || echo "$key-$name.conf")")
+         if [[ $x == - ]]; then sec_set "$key" ""; continue; fi
+         if ! p=$(conf_ref "$x"); then
+           [[ $p == *"no such file"* ]] || { echo "  $p"; continue; }
+           ask_yn "  $x does not exist: create it from the shared $l?" y || continue
+           p=$CONF/$x
+           act_mkdir "$(dirname "$p")" 700
+           if [[ -f $CONF/$l ]]; then act_write "$p" 600 < "$CONF/$l"
+           else secrets_conf_template "$([[ $(readlink -m -- "$(installed_lib)") == "$SECRETS_ROOT_LIB" ]] && echo user-root || echo user)" | act_write "$p" 600; fi
+           echo "  created $(_show "$p"): edit it, it applies from the next start"
+         fi
+         sec_set "$key" "$x" ;;
+      10) if [[ "${SEC[*]}" == "${before[*]}" && ${#SEC[@]} == "${#before[@]}" ]]; then
            echo "nothing changed"; return 0
          fi
          tmp=$(mktemp)
-         { head -n "$s" "$TOOLS"; printf '%s\n' "${SEC[@]}"; tail -n +"$((e + 1))" "$TOOLS"; } > "$tmp"
+         { head -n "$s" "$TF"; printf '%s\n' "${SEC[@]}"; tail -n +"$((e + 1))" "$TF"; } > "$tmp"
          # same check as at every start
          if ! conf_load "$tmp" "$name"; then rm -f "$tmp"; echo "  refused (see above): change it and save again"; continue; fi
          echo
-         diff -u --label "before" --label "after" "$TOOLS" "$tmp" | tail -n +3 || true
+         diff -u --label "before" --label "after" "$TF" "$tmp" | tail -n +3 || true
          echo
-         if ! ask_yn "Save this to $(_show "$TOOLS")?" y; then rm -f "$tmp"; continue; fi
-         act_write "$TOOLS" keep < "$tmp" || { rm -f "$tmp"; die "could not write $TOOLS"; }
+         if ! ask_yn "Save this to $(_show "$TF")?" y; then rm -f "$tmp"; continue; fi
+         act_write "$TF" keep < "$tmp" || { rm -f "$tmp"; die "could not write $TF"; }
          rm -f "$tmp"
          echo "saved [$name] (undo: $P_UNDO last). It applies from the next start of '$name'."
          return 0 ;;
