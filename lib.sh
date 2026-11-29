@@ -864,7 +864,17 @@ newest_of() {
 # tty_fix: undo what a program that crashed in raw mode leaves behind (no
 # echo, Enter = ^M, keys not delivered), so prompts (ours and sudo's) work.
 # Only these bits: your own stty settings (e.g. -ixon) stay.
-tty_fix() { { stty echo icanon icrnl isig opost onlcr </dev/tty; } 2>/dev/null || true; }
+tty_fix() { tty_in_fg && tty_set echo icanon icrnl isig opost onlcr; true; }
+
+# tty_in_fg: true when our job owns the terminal. Started with "&", changing
+# the terminal settings stops us (SIGTTOU: "suspended (tty output)") forever.
+tty_in_fg() {
+  local s; s=$(</proc/$$/stat) 2>/dev/null || return 1
+  read -r -a s <<<"${s##*) }"                  # state ppid pgrp session tty tpgid
+  [[ ${s[2]} == "${s[5]}" ]]
+}
+# tty_set ARGS: stty on the terminal; never stops even if we just lost it.
+tty_set() { ( trap '' TTOU; stty "$@" </dev/tty ) 2>/dev/null; }
 
 # tty_read VAR [PROMPT]: read one line from the keyboard (readline: arrows,
 # backspace, Ctrl-U, paste and UTF-8 all work), after tty_fix. Echo goes to the terminal, never into a $(...) of the caller.

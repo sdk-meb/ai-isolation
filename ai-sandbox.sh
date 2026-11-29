@@ -518,7 +518,7 @@ if [[ $NODE_MODE == 0 ]]; then
   TTY_STATE=""
   if [[ -t 0 ]]; then TTY_STATE=$(stty -g 2>/dev/null) || TTY_STATE=""; fi
   [[ -n $TTY_STATE ]] || launch
-  trap 'stty "$TTY_STATE" 2>/dev/null' EXIT
+  trap 'tty_in_fg && tty_set "$TTY_STATE"' EXIT   # skipped when run with &
   trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
   rc=0; ( launch ) || rc=$?
   exit "$rc"
