@@ -76,7 +76,7 @@ paths_load() {
   for key in name admin undo supervisor real-prefix wrapper-tag hook-mark tmp-suffix \
              undo-tmp-suffix test-profile dialog-title src-launcher src-admin src-undo \
              src-supervisor install-files tools-file policy-file secrets-list secrets-conf \
-             check-script hook-script log-file state-backups state-created xdg-config \
+             check-script hook-script completion-script log-file state-backups state-created xdg-config \
              xdg-state xdg-data xdg-cache xdg-runtime system-bin system-lib system-etc \
              system-state system-rc user-bin user-lib user-rc user-conf user-state \
              runtime-dir aisup-log desktop-user bwrap dialog \

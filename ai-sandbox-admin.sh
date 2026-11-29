@@ -409,7 +409,9 @@ cmd_install() {
   read -ra files <<<"$P_INSTALL_FILES"
   for f in "${files[@]}"; do
     if [[ $f == "$P_HOOK_SCRIPT" ]]; then   # the hook calls the installed admin by its full path
-      act_write "$LIBDIR/$f" 644 < <(sed "s|^ADMIN=\"\"|ADMIN='$BIN/$P_ADMIN'|" "$SRC/$f")
+      act_write "$LIBDIR/$f" 644 < <(sed "s|^ADMIN=\"\"|ADMIN='$BIN/$P_ADMIN'|; s|^COMPLETION=\"\"|COMPLETION='$LIBDIR/$P_COMPLETION_SCRIPT'|" "$SRC/$f")
+    elif [[ $f == "$P_COMPLETION_SCRIPT" ]]; then
+      act_write "$LIBDIR/$f" 644 < <(sed "s|^_AIS_LAUNCHER=\"\"|_AIS_LAUNCHER='$BIN/$P_NAME'|; s|^_AIS_ADMIN=\"\"|_AIS_ADMIN='$BIN/$P_ADMIN'|; s|^_AIS_UNDO=\"\"|_AIS_UNDO='$BIN/$P_UNDO'|" "$SRC/$f")
     else
       act_install "$SRC/$f" "$LIBDIR/$f" 644      # tools/policy.conf = defaults for new users
     fi
@@ -1188,5 +1190,6 @@ case "${1:-}" in
   list)      cmd_list ;;
   check)     cmd_check ;;
   verify)    shift; cmd_verify "${1:-}" ;;   # internal: the shell hook, at every shell start
+  _complete) conf_tools "$TOOLS" | grep -vxF "$P_TEST_PROFILE" || true ;;   # internal: zsh completion
   *) awk 'NR > 2 && /^# =+$/ { exit } NR > 2' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
