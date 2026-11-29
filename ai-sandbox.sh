@@ -120,8 +120,11 @@ NAME="${1:-}"
 shift
 
 if [[ $NAME == "$P_TEST_PROFILE" ]]; then
-  # built-in test profile: a shell with only the common rules
+  # built-in test profile: a shell with only the common rules (paths.conf)
   conf_load /dev/null "$NAME" || true
+  for kv in $P_TEST_SETTINGS; do
+    conf_set "${kv%%=*}" "${kv#*=}" || die "paths.conf test-settings: $kv: $REPLY"
+  done
   T_EXEC=$P_INSIDE_SHELL
 else
   rc=0; conf_load "$TOOLS" "$NAME" || rc=$?

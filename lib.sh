@@ -74,7 +74,7 @@ paths_load() {
   # every key the scripts use must be there (an empty system-lib or
   # secrets-list must never quietly mean "nothing")
   for key in name admin undo supervisor real-prefix wrapper-tag hook-mark tmp-suffix \
-             undo-tmp-suffix test-profile dialog-title src-launcher src-admin src-undo \
+             undo-tmp-suffix test-profile test-settings dialog-title src-launcher src-admin src-undo \
              src-supervisor install-files tools-file policy-file secrets-list secrets-conf \
              check-script hook-script completion-script log-file state-backups state-created xdg-config \
              xdg-state xdg-data xdg-cache xdg-runtime system-bin system-lib system-etc \
@@ -177,6 +177,24 @@ conf_file_of() {
   done <<<"$CONF_TEXT"
 }
 
+# conf_global FILE KEY  ->  REPLY = the global value of KEY (the last global
+# line of it, above the first [section] of FILE or an include), or ""
+conf_global() {
+  local line sec=no
+  REPLY=""
+  conf_read "$1" || return 0
+  local v=""
+  while IFS= read -r line; do
+    if [[ $line == "@file "* ]]; then sec=no; continue; fi
+    strip "${line%%#*}"; line=$REPLY
+    if [[ $line == "["* ]]; then sec=yes; continue; fi
+    [[ $sec == no ]] || continue
+    if [[ $line == *=* ]]; then strip "${line%%=*}"; [[ $REPLY == "$2" ]] || continue; strip "${line#*=}"; v=$REPLY
+    elif [[ $line == "$2" ]]; then v=""; fi
+  done <<<"$CONF_TEXT"
+  REPLY=$v
+}
+
 # conf_tools FILE  ->  every [section] name (FILE and its includes), one per line
 conf_tools() {
   local line
@@ -211,6 +229,7 @@ err_log() {
 CONF_KEYS=" exec wrapped exec-newest type project aisup args env-set env-pass exec-allow ro rw rw-file runs policy secrets "
 CONF_GLOBAL=" type project aisup args env-set env-pass exec-allow ro rw rw-file policy secrets "
 CONF_ONCE=" exec-newest type project aisup policy secrets "     # at most one line each
+CONF_NEEDED=" exec type project aisup "   # must end up with a value (tool or global)
 
 # conf_set KEY VALUE  ->  checks VALUE against the rule of KEY and adds it to
 # the T_* variables; status 1 with REPLY = what is wrong. Uses CONF_SECS
@@ -260,18 +279,21 @@ conf_set() {
 
 # conf_load FILE NAME  ->  fills the T_* variables from section [NAME], with
 # the global lines (above the first [section] of each file) for every key the
-# tool doesn't set itself. Every line is checked; errors go through conf_err.
+# tool doesn't set itself. No defaults in the code: CONF_NEEDED keys must get
+# a value from one or the other. `key` or `key =` (no value) clears the key:
+# in a tool, it drops the global value; lines after it add again.
+# Every line is checked; errors go through conf_err.
 #   returns 0 = found, 1 = no such section, 2 = error
 conf_load() {
   local file=$1 want=$2 raw line key val section="" found=1 cur=${1##*/} where="" n=0 k loc
-  local -A glob=() mine=()               # key -> "LOC<US>VALUE" lines
+  local -A glob=() mine=() cleared=()    # key -> "LOC<US>VALUE" lines; where it was cleared
   local CONF_SECS=" " US=$'\x1f'
 
   # defaults
   # exec/wrapped may repeat (several programs of one tool), paired in order:
   # T_EXECS[i] is the real program behind the wrapper at T_WRAPS[i].
   # T_EXEC/T_WRAPPED = the first pair (the main program).
-  T_EXEC="" T_TYPE=cli T_PROJECT=cwd T_AISUP=no T_WRAPPED="" T_EXECNEWEST="" T_POLICY="" T_SECRETS=""
+  T_EXEC="" T_TYPE="" T_PROJECT="" T_AISUP="" T_WRAPPED="" T_EXECNEWEST="" T_POLICY="" T_SECRETS=""
   T_EXECS=() T_WRAPS=() T_RUNS=() T_ARGS=() T_RO=() T_RW=() T_RWFILE=() T_ENVSET=() T_ENVPASS=() T_EXECALLOW=()
 
   conf_read "$file" || return 2                    # a wrong include
@@ -287,28 +309,42 @@ conf_load() {
       section=${BASH_REMATCH[1]}; CONF_SECS+="$section "
       if [[ $section == "$want" ]]; then
         if (( found == 0 )); then conf_err "$cur:$n: [$want] is defined twice (first in $where)"; return 2; fi
-        found=0 where=$cur
+        found=0 where=$cur:$n
       fi
       continue
     fi
     [[ -z $section || $section == "$want" ]] || continue
 
-    if [[ $line != *=* ]]; then conf_err "$cur:$n: not 'key = value': $line"; return 2; fi
-    strip "${line%%=*}"; key=$REPLY
-    strip "${line#*=}"; val=$REPLY
+    if [[ $line == *=* ]]; then
+      strip "${line%%=*}"; key=$REPLY
+      strip "${line#*=}"; val=$REPLY
+    else key=$line val=""; fi                      # `key` alone = `key =`
+    if [[ $key == include ]]; then
+      [[ -z $section ]] || { conf_err "$cur:$n: 'include' must be above the first [section]"; return 2; }
+      continue
+    fi
+    [[ $CONF_KEYS == *" $key "* ]] || { conf_err "$cur:$n: unknown key '$key' (see the top of $P_TOOLS_FILE)"; return 2; }
     if [[ -z $section ]]; then                     # global
-      [[ $key != include ]] || continue
-      [[ $CONF_KEYS == *" $key "* ]] || { conf_err "$cur:$n: unknown key '$key'"; return 2; }
       [[ $CONF_GLOBAL == *" $key "* ]] || { conf_err "$cur:$n: '$key' can't be global: it belongs in a tool's [section]"; return 2; }
-      glob[$key]+="$cur:$n$US$val"$'\n'
+      if [[ -z $val ]]; then glob[$key]=""; else glob[$key]+="$cur:$n$US$val"$'\n'; fi
     else
-      [[ $key != include ]] || { conf_err "$cur:$n: 'include' must be above the first [section]"; return 2; }
-      mine[$key]+="$cur:$n$US$val"$'\n'
+      if [[ -z $val ]]; then mine[$key]="" cleared[$key]=$cur:$n; else mine[$key]+="$cur:$n$US$val"$'\n'; fi
     fi
   done <<<"$CONF_TEXT"
   (( found == 0 )) || return 1
 
   for k in "${!glob[@]}"; do [[ -n ${mine[$k]+x} ]] || mine[$k]=${glob[$k]}; done
+  for k in $CONF_NEEDED; do
+    [[ -z ${mine[$k]:-} ]] || continue
+    if [[ -n ${cleared[$k]:-} ]]; then
+      conf_err "${cleared[$k]} [$want]: '$k' is cleared, but it needs a value"
+    else
+      if [[ $CONF_GLOBAL == *" $k "* ]]; then
+        conf_err "$where [$want]: '$k' has no value: set it in [$want] or as a global line above the first [section]"
+      else conf_err "$where [$want]: '$k' has no value: set it in [$want]"; fi
+    fi
+    return 2
+  done
   for k in "${!mine[@]}"; do
     if [[ $CONF_ONCE == *" $k "* && ${mine[$k]} == *$'\n'?* ]]; then
       conf_err "${mine[$k]%%"$US"*} [$want]: '$k' is set twice"; return 2
@@ -318,8 +354,7 @@ conf_load() {
       conf_set "$k" "$val" || { conf_err "$loc [$want]: $k = $val: $REPLY"; return 2; }
     done <<<"${mine[$k]}"
   done
-  # exec/wrapped were added key by key: keep their order (pairs) as written
-  [[ -n $T_EXEC ]] || { conf_err "$where [$want]: no 'exec =' line (the real program)"; return 2; }
+  # (exec/wrapped keep the order they were written in: pairs)
   if (( (${#T_EXECS[@]} > 1 || ${#T_WRAPS[@]} > 1) && ${#T_EXECS[@]} != ${#T_WRAPS[@]} )); then
     conf_err "$where [$want]: ${#T_EXECS[@]} 'exec' but ${#T_WRAPS[@]} 'wrapped' lines — each wrapped program needs its own exec"
     return 2

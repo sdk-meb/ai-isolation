@@ -715,7 +715,13 @@ cmd_add() {
   for r in "${reals[@]}"; do [[ ! -e $(dirname "$r")/resources/app.asar ]] || electron=yes; done
 
   # --- 2. name + type + project ---------------------------------------------
-  local def name type guess=cli proj_def=cwd project
+  # suggestions = your global lines in tools.conf; a value equal to the
+  # global one is not written into the section (the global applies)
+  local def name type guess project g_type g_project g_aisup
+  conf_global "$TOOLS" type;    g_type=$REPLY
+  conf_global "$TOOLS" project; g_project=$REPLY
+  conf_global "$TOOLS" aisup;   g_aisup=$REPLY
+  guess=$g_type
   def=$(basename "$exe" | tr 'A-Z' 'a-z' | sed 's/\.appimage$//; s/[^a-z0-9_-]/-/g')
   name=$(ask "Profile name (its [section] in $P_TOOLS_FILE)" "$def")
   [[ $name =~ ^[A-Za-z0-9_-]+$ && $name != "$P_TEST_PROFILE" && $name != secrets ]] \
@@ -726,8 +732,8 @@ cmd_add() {
   type=$(ask "Type: cli (terminal) or gui (window)" "$guess")
   [[ $type == cli || $type == gui ]] || die "type must be cli or gui"
 
-  if [[ $type == gui ]]; then proj_def="~/Workspace"; fi
-  project=$(ask "Folder it may write (cwd = where it is started)" "$proj_def")
+  project=$(ask "Folder it may write (cwd = where it is started)" "$g_project")
+  [[ -n $project ]] || die "it needs a project folder (or cwd)"
 
   # --- 2b. the rename ------------------------------------------------------
   # Each real program is moved aside and a wrapper takes its place, so EVERY
@@ -800,7 +806,7 @@ cmd_add() {
   fi
   args=$(ask "Extra program arguments ('-' = none)" "$args_def")
   envs=$(ask "Env variables to pass in, e.g. API keys ('-' = none)" "-")
-  if ask_yn "Ask before it runs unknown programs (aisup)?" n; then aisup=yes; fi
+  if ask_yn "Ask before it runs unknown programs (aisup)?" "$([[ $g_aisup == yes ]] && echo y || echo n)"; then aisup=yes; fi
   # other sandboxed tools it starts (vscode -> copilot, a CLI -> a GUI app):
   # they run inside its sandbox, which then also gets their files
   local runs="-" others
@@ -833,8 +839,8 @@ cmd_add() {
       printf 'wrapped = %s\n' "$(tildify "${exes[i]}")"   # the original path, now the wrapper
     done
     [[ -z $newest ]] || printf 'exec-newest = %s\n' "$newest"   # always run the newest version
-    printf 'type = %s\n' "$type"
-    printf 'project = %s\n' "$project"
+    [[ $type == "$g_type" ]]       || printf 'type = %s\n' "$type"
+    [[ $project == "$g_project" ]] || printf 'project = %s\n' "$project"
     for x in "${rw[@]}";     do printf 'rw = %s\n' "$x"; done
     for x in "${rwfile[@]}"; do printf 'rw-file = %s\n' "$x"; done
     for x in "${ro[@]}";     do printf 'ro = %s\n' "$x"; done
@@ -842,7 +848,7 @@ cmd_add() {
     [[ $envs == - ]] || printf 'env-pass = %s\n' "$envs"
     for x in "${allow[@]}";  do printf 'exec-allow = %s\n' "$x"; done
     [[ $runs == - ]] || printf 'runs = %s\n' "$runs"
-    printf 'aisup = %s\n' "$aisup"
+    [[ $aisup == "$g_aisup" ]] || printf 'aisup = %s\n' "$aisup"
   )
   echo
   echo "This will be added to $TOOLS:"
@@ -905,7 +911,11 @@ cmd_remove() {
 # (no hand-editing; same checks as add; logged, so ai-sandbox-undo reverses it)
 # -----------------------------------------------------------------------------
 # SEC = the lines of the [section] being edited (header excluded, comments kept)
-sec_key() { local l; l=$(trim "${1%%#*}"); if [[ $l == *=* ]]; then trim "${l%%=*}"; fi; }
+sec_key() {      # sec_key LINE -> its key ("key = v", or a bare "key" that clears it)
+  strip "${1%%#*}"
+  if [[ $REPLY == *=* ]]; then strip "${REPLY%%=*}"; printf '%s' "$REPLY"
+  elif [[ -n $REPLY && $REPLY != "["* ]]; then printf '%s' "$REPLY"; fi
+}
 sec_val() { local l; l=$(trim "${1%%#*}"); trim "${l#*=}"; }
 sec_all() {      # sec_all KEY -> every value of KEY, space-joined (status 1 if none)
   local l out="" found=1
@@ -953,6 +963,8 @@ sec_show() {     # the section's settings, without comments and blank lines
   done
 }
 
+g() { conf_global "$TOOLS" "$1"; echo "${REPLY:-none} (global)"; }   # g KEY -> its global value, for the menu
+
 update_tool() {
   local name=$1 s e l x p ans key tmp TF
   conf_tools "$TOOLS" | grep -qx -- "$name" || die "'$name' is not configured (add it with: $P_ADMIN add)"
@@ -969,20 +981,20 @@ update_tool() {
     sec_show
     echo
     choose "Change what? " \
-      "project: folder it may write      (now: $(sec_all project || echo cwd))" \
-      "type: cli or gui                  (now: $(sec_all type || echo cli))" \
+      "project: folder it may write      (now: $(sec_all project || g project))" \
+      "type: cli or gui                  (now: $(sec_all type || g type))" \
       "add a folder or file it may see   (rw / ro / rw-file)" \
       "remove a setting                  (a path, env-set, exec-allow, ...)" \
       "program arguments                 (now: $(sec_all args || echo -))" \
       "env variables passed in           (now: $(sec_all env-pass || echo -))" \
-      "aisup: ask before unknown programs (now: $(sec_all aisup || echo no))" \
+      "aisup: ask before unknown programs (now: $(sec_all aisup || g aisup))" \
       "other sandboxed tools it may run  (now: $(sec_all runs || echo -))" \
       "its own policy file               (now: $(sec_all policy || echo "$P_POLICY_FILE, the shared one"))" \
       "its own secrets file              (now: $(sec_all secrets || echo "$P_SECRETS_CONF, the shared one"))" \
       "save" \
       "quit without saving"
     case $CHOICE_I in
-      0) x=$(ask "Folder it may write (cwd = where it is started)" "$(sec_all project || echo cwd)")
+      0) x=$(ask "Folder it may write (cwd = where it is started)" "$(sec_all project || { conf_global "$TOOLS" project; echo "$REPLY"; })")
          if [[ $x != cwd ]]; then
            p=$(expand_home "$x")
            if [[ $p != /* ]]; then echo "  use cwd, a full path or ~/..."; continue; fi
@@ -1033,7 +1045,8 @@ update_tool() {
            echo "  variable NAMES only, space-separated (e.g. ANTHROPIC_API_KEY OPENAI_API_KEY)"; continue
          fi
          sec_set env-pass "$x" ;;
-      6) if ask_yn "Ask before it runs unknown programs (aisup)?" "$([[ $(sec_all aisup) == yes ]] && echo y || echo n)"
+      6) x=$(sec_all aisup) || { conf_global "$TOOLS" aisup; x=$REPLY; }
+         if ask_yn "Ask before it runs unknown programs (aisup)?" "$([[ $x == yes ]] && echo y || echo n)"
          then sec_set aisup yes; else sec_set aisup no; fi ;;
       7) local others
          others=$(other_tools "$name")

@@ -202,13 +202,14 @@ secrets = secrets-claude.conf     # its own secrets rules, INSTEAD of secrets.co
 ```
 
 - `#` starts a comment anywhere on a line.
-- **Global defaults.** `key = value` lines above the first `[section]` (of `tools.conf` or an included file) apply to every tool that doesn't set that key itself. A tool's own line replaces the global one; for repeatable keys (`rw`, `ro`, …) a tool's lines replace all the global lines of that key. Any key may be global except `exec`, `wrapped`, `exec-newest` and `runs`.
+- **Global defaults.** `key = value` lines above the first `[section]` (of `tools.conf` or an included file) apply to every tool that doesn't set that key itself. A tool's own line replaces the global one; for repeatable keys (`rw`, `ro`, …) a tool's lines replace all the global lines of that key. Any key may be global except `exec`, `wrapped`, `exec-newest` and `runs`. In a tool, **`key` alone or `key =`** clears that key for the tool (the global value is dropped); lines after it add again. **There are no defaults in the code:** `exec`, `type`, `project` and `aisup` must get a value, from the tool or a global line (a new `tools.conf` starts with `type = cli`, `project = cwd`, `aisup = no`; an older one needs these 3 lines added at the top). `add` suggests the global values and leaves out a line that equals them.
   ```ini
   aisup = yes                 # every tool asks before unknown programs …
   env-pass = HTTPS_PROXY
 
   [claude]
   aisup = no                  # … except this one
+  env-pass                    # and gets no HTTPS_PROXY
   ```
 - **Every line is checked**, at every start and by `add`, `update`, `list`. A wrong one gives `config error: tools.conf:12 [claude]: type = window: must be cli or gui`: an unknown key, a value missing or not matching its rule (`type` cli|gui, `aisup` yes|no, paths full `/…` or `~/…`, `env-set` NAME=VALUE, `env-pass` variable names, `exec-allow` /… or *…, `runs` existing tools, `policy`/`secrets` existing files), a single-value key set twice, no `exec`, a bad `[section]` name. The tool then doesn't start (without a terminal: an error dialog), `list` shows it as `broken`, and the error is appended to `~/.local/state/ai-sandbox/errors.log` (also every refused start).
 - `shell` is a reserved name.
