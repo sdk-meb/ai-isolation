@@ -98,16 +98,15 @@ act_begin "$P_NAME $*"
 # First use: copy the default config into the user's home.
 ensure_conf "$CONF" "$LIB"
 
-# The config must be yours and writable by nobody else: tools.conf, the files
-# it includes, policy.conf (a tool's own policy/secrets file: checked below).
+# The config must be yours and writable by nobody else: tools.conf and
+# policy.conf (a tool's own policy/secrets file: checked below).
 conf_owned() {        # conf_owned FILE -> dies unless FILE is yours, mode <= 755
   local owner mode
   read -r owner mode < <(stat -L -c '%u %a' "$1") || die "missing $1"
   (( owner == UID && (8#$mode & 8#022) == 0 )) \
     || die "$1 must belong to you and not be group/world-writable (chmod 600 $1)"
 }
-conf_read "$TOOLS" || die "fix the include lines in $TOOLS"
-for f in "${CONF_FILES[@]}" "$POLICY"; do conf_owned "$f"; done
+for f in "$TOOLS" "$POLICY"; do conf_owned "$f"; done
 
 
 # =============================================================================
@@ -205,7 +204,7 @@ BWRAP="$(command -v "$P_BWRAP")" || die "bubblewrap ($P_BWRAP) is not installed"
 if [[ $NAME != "$P_TEST_PROFILE" ]]; then
   act_mkdir "$P_RUNTIME_DIR" 700
   LOCK=$P_RUNTIME_DIR/$NAME$P_LOCK_SUFFIX
-  [[ -e $LOCK ]] || act_write "$LOCK" 600 </dev/null   # logged: undo/purge remove it
+  [[ -e $LOCK ]] || act_write "$LOCK" 600 </dev/null   # logged: undo removes it
   exec 9<"$LOCK"
   flock -n 9 || die "[$NAME] is already running — only one session at a time. Close it first."
 fi

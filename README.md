@@ -202,7 +202,7 @@ secrets = secrets-claude.conf     # its own secrets rules, INSTEAD of secrets.co
 ```
 
 - `#` starts a comment anywhere on a line.
-- **Global defaults.** `key = value` lines above the first `[section]` (of `tools.conf` or an included file) apply to every tool that doesn't set that key itself. A tool's own line replaces the global one; for repeatable keys (`rw`, `ro`, …) a tool's lines replace all the global lines of that key. Any key may be global except `exec`, `wrapped`, `exec-newest` and `runs`. In a tool, **`key` alone or `key =`** clears that key for the tool (the global value is dropped); lines after it add again. **There are no defaults in the code:** `exec`, `type`, `project` and `aisup` must get a value, from the tool or a global line (a new `tools.conf` starts with `type = cli`, `project = cwd`, `aisup = no`; an older one needs these 3 lines added at the top). `add` suggests the global values and leaves out a line that equals them.
+- **Global defaults.** `key = value` lines above the first `[section]` of `tools.conf` apply to every tool that doesn't set that key itself. A tool's own line replaces the global one; for repeatable keys (`rw`, `ro`, …) a tool's lines replace all the global lines of that key. Any key may be global except `exec`, `wrapped`, `exec-newest` and `runs`. In a tool, **`key` alone or `key =`** clears that key for the tool (the global value is dropped); lines after it add again. **There are no defaults in the code:** `exec`, `type`, `project` and `aisup` must get a value, from the tool or a global line (a new `tools.conf` starts with `type = cli`, `project = cwd`, `aisup = no`; an older one needs these 3 lines added at the top). `add` suggests the global values and leaves out a line that equals them.
   ```ini
   aisup = yes                 # every tool asks before unknown programs …
   env-pass = HTTPS_PROXY
@@ -237,10 +237,7 @@ secrets = secrets-claude.conf     # its own secrets rules, INSTEAD of secrets.co
 - **Config files per tool.** By default every tool uses the three shared files: `tools.conf`, `policy.conf` and `secrets.conf`. Two optional lines in a `[section]` give one tool its own files:
   - **`policy = FILE`**: that tool's aisup rules. They are used **instead of** `policy.conf`; the shared file is ignored for that tool. The launcher still puts `allow <bwrap>`, `allow <its exec>` and its `exec-allow` lines first.
   - **`secrets = FILE`**: that tool's secrets rules, used **instead of** your `~/.config/ai-sandbox/secrets.conf`. The built-in `secrets.list` and the admin's `/etc/ai-sandbox/secrets.conf` always apply too, so a tool's own file can't un-hide what those hide. Same rules as your `secrets.conf`: `deny` and `allow` in a user install, `deny` only in a root install.
-  - **`include = FILE`**, above the first `[section]` of `tools.conf`, reads more `[sections]` from FILE (repeatable, and an included file may include others). Those tools are global and shared exactly as if they were written in `tools.conf`. A `[name]` may be defined only once across all the files. `remove` and `update` edit the file that holds the section; `add` appends to `tools.conf`.
   ```ini
-  include = tools-gui.conf        # at the top of tools.conf
-
   [copilot]
   wrapped = ~/.local/bin/copilot
   exec = ~/.local/bin/.ai-real-copilot
@@ -393,78 +390,45 @@ A command that changes nothing writes nothing. Changes made with `sudo` (e.g. wr
 ai-sandbox-undo                 # runs that can still be undone, newest first, with their changes
 ai-sandbox-undo last            # undo the newest run (asks first; -y = don't ask, -n = dry run)
 ai-sandbox-undo <RUN-ID>        # undo one run
-ai-sandbox-undo all             # undo everything → back to before the install
-ai-sandbox-undo purge           # after `all`: delete the log, backups, this tool, aisup.log
-                                # and the empty folders it created.
-                                # Before `all`: only frees space (backups of undone runs)
 ```
+Everything at once, log included: `ai-sandbox-admin uninstall --purge` (see [Uninstall](#uninstall)).
 
-- **It can stop anywhere.** Every change is logged *before* it is made, so a Ctrl-C, a crash, a power cut or a failing command never leaves a change the log doesn't know about. Undo recognises logged changes that never happened and skips them quietly. An undo that stopped half-way continues where it left off when you run it again. `../vm-test` (test 98) kills install, list, uninstall and undo with SIGKILL at **every single step**, for a user install, a root install, and a `dpkg-divert` of a package file. Each time, `undo all` + `purge` gives back the home and the system **byte for byte** as before, except for the tool data and newer versions listed under *What stays* below.
-- **Which undo to run.** The very first thing `install` does is put the undo tool next to the log, so even an install that stopped at its first step can be undone with `~/.local/state/ai-sandbox/ai-sandbox-undo all` (root: `/var/lib/ai-sandbox/ai-sandbox-undo all`).
+- **It can stop anywhere.** Every change is logged *before* it is made, so a Ctrl-C, a crash, a power cut or a failing command never leaves a change the log doesn't know about. Undo recognises logged changes that never happened and skips them quietly. An undo that stopped half-way continues where it left off when you run it again. `../vm-test` (test 98) kills install, list, uninstall and undo with SIGKILL at **every single step**, for a user install, a root install, and a `dpkg-divert` of a package file. Each time, undoing every run and purging gives back the home and the system **byte for byte** as before, except for the tool data and newer versions listed under *What stays* below.
+- **Which undo to run.** The very first thing `install` does is put the undo tool next to the log, so even an install that stopped at its first step can be undone with `~/.local/state/ai-sandbox/ai-sandbox-undo last` (root: `/var/lib/ai-sandbox/ai-sandbox-undo last`).
 - **Shell rc files** (`~/.bashrc`, `~/.zshrc`, `/etc/bash.bashrc`, `/etc/zsh/zshrc`): undo removes exactly the 2 lines the install added. Your own later edits stay. A leftover hook line is harmless anyway: it only runs if its script exists.
 
 - **Safe by default.** Before reversing a change, it checks that the thing still looks the way the log says. The check compares content (a sha256 hash), not mtime: rewriting the same content does not count as a change. If you or an update changed it since (e.g. you edited `tools.conf` by hand), that step is skipped and reported. `-f` forces it, after saving the current version to `backups/forced-*`.
 - **Non-empty folders are never deleted**, even with `-f` (e.g. `~/.claude` once the tool has saved data in it).
 - **Undoing the install or an uninstall** removes or restores `ai-sandbox-undo` itself. For that case, use the copy next to the log, which always stays: `~/.local/state/ai-sandbox/ai-sandbox-undo` (root: `/var/lib/ai-sandbox/ai-sandbox-undo`).
 - **Re-wraps after an update** are logged as notes, not as changes: undoing the install leaves the *newest* version of the tool in place. The obsolete old version is dropped, not backed up.
-- **Backups** hold every file the setup overwrote or deleted. `ai-sandbox-undo purge` frees the ones no longer needed.
+- **Backups** hold every file the setup overwrote or deleted. `uninstall --purge` deletes them with the log.
 
 ## Uninstall
 
 ```sh
-ai-sandbox-admin remove --all   # each user: put the real programs back (config kept)
-su -; ai-sandbox-admin uninstall   # root install
-ai-sandbox-admin uninstall      # or, for a user install (also removes all; asks about config)
+ai-sandbox-admin remove --all        # each user: put the real programs back (config kept)
+ai-sandbox-admin uninstall           # remove the programs, wrappers and hooks; keeps the log
+ai-sandbox-admin uninstall --purge   # … and every trace: back to before the install
+su -; ai-sandbox-admin uninstall [--purge]   # root install (each user first: remove --all)
 ```
 
 The tools' own data (`~/.claude`, `~/.config/Cursor`, …) is never touched.
 
 **Two ways out:**
-- **`uninstall`** removes the programs, the wrappers and the hooks, and keeps the log, so you can still undo the uninstall.
-- **`undo all` then `purge`** returns to *exactly* the state before the install, including the log itself. That's the one to use after a trial:
+- **`uninstall`** removes the programs, the wrappers and the hooks, and asks about your config. It keeps the log, so `~/.local/state/ai-sandbox/ai-sandbox-undo last` can still bring it all back.
+- **`uninstall --purge`** asks once, uninstalls, then undoes **every** logged change (wrappers → real programs, rc-file hooks, `~/.local/bin` + `~/.local/lib/ai-sandbox`, your config, the folders it made), and finally deletes the log, the backups, the undo copy, `errors.log`, `~/.local/state/aisup.log` and every **empty** folder the sandbox created. That's the one to use after a trial. First **close every sandboxed tool**.
 
-```sh
-~/.local/state/ai-sandbox/ai-sandbox-undo all     # user install (root: /var/lib/ai-sandbox/ai-sandbox-undo all)
-~/.local/state/ai-sandbox/ai-sandbox-undo purge
-```
-
-What stays after `undo all` + `purge`, on purpose:
+What stays after `--purge`, on purpose:
 - the data a tool saved while it ran (`~/.claude/…`), exactly as if it had run without the sandbox;
-- a newer tool version an updater installed meanwhile.
-
-### Remove everything
-
-Run these to remove every file, folder and edit that ai-sandbox made, and go back to the state before the install. First **close every sandboxed tool** (claude, copilot, VS Code, Cursor…).
-
-**User install** (`~/.local`):
+- a newer tool version an updater installed meanwhile;
+- anything **you changed after** the sandbox made it (typically `tools.conf` edited by hand): that step is skipped and reported, and then **nothing is purged**, so nothing is lost. Look, then force those steps and finish the purge with the copy next to the log:
 
 ```sh
-U=~/.local/state/ai-sandbox/ai-sandbox-undo   # the copy next to the log: it survives uninstall
-
-$U list                 # what can still be undone
-$U -n all               # dry run: shows every step, changes nothing
-$U all                  # undo everything: wrappers -> real programs, rc-file hooks,
-                        # programs in ~/.local/bin + ~/.local/lib/ai-sandbox, your config
-$U purge                # delete the log, backups, this undo tool, ~/.local/state/aisup.log
-                        # and every EMPTY folder the sandbox created
+~/.local/state/ai-sandbox/ai-sandbox-undo            # what is left, and why
+~/.local/state/ai-sandbox/ai-sandbox-undo -f _purge  # force them (current versions saved first), then purge
 ```
 
-If `all` reports **skipped** steps, the file was changed after it was made (typically `~/.config/ai-sandbox/tools.conf` that you edited by hand, or added tools to with `add`). Look at what it says, then force those steps:
-
-```sh
-$U -f all               # saves the current version to backups/forced-* first
-cp -r ~/.local/state/ai-sandbox/backups/forced-* ~/somewhere/   # keep them? purge deletes backups
-$U purge
-```
-
-**Root install** (`/usr/local`): every user first runs the user steps above (their wrappers, and `dpkg-divert`s made with sudo, are in *their* log). Then as root:
-
-```sh
-su -
-/var/lib/ai-sandbox/ai-sandbox-undo all
-/var/lib/ai-sandbox/ai-sandbox-undo purge
-rm -r /etc/ai-sandbox   # only if it is still there: uninstall keeps secrets.conf once you edited it
-```
+**Root install** (`/usr/local`): every user first runs `ai-sandbox-admin remove --all` (their wrappers, and `dpkg-divert`s made with sudo, are in *their* log). Then as root `ai-sandbox-admin uninstall --purge`. `/etc/ai-sandbox/secrets.conf` is kept once you edited it: `rm -r /etc/ai-sandbox` by hand.
 
 **Check that nothing is left.** Each command should print nothing:
 

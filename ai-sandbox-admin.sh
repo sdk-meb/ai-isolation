@@ -8,7 +8,7 @@
 #   remove --all     the same for every tool (config kept)
 #   list             every tool and its status; offers to wrap what isn't
 #   check            test the sandbox walls from the current folder
-#   uninstall        remove the programs
+#   uninstall        remove the programs (--purge: and every trace, log included)
 #
 # Config: ~/.config/ai-sandbox/. Every change is logged: undo with ai-sandbox-undo.
 # =============================================================================
@@ -314,8 +314,6 @@ cmd_list() {
   if (( EUID != 0 )) && runner >/dev/null; then ensure_conf "$CONF" "$(installed_lib)"; fi
   [[ -f $TOOLS ]] || { echo "no tools yet ($TOOLS): $P_ADMIN add"; return 0; }
   echo "Config:  $(_show "$TOOLS")   (also $P_POLICY_FILE, $P_SECRETS_CONF there)"
-  local inc; inc=$(conf_files "$TOOLS" | tail -n +2 | while IFS= read -r f; do printf ' %s' "$(basename "$f")"; done) || true
-  [[ -z $inc ]] || echo "Includes:$inc"
   echo
   list_tools "$TOOLS"
   # offer to fix what can be fixed (as your user, once installed)
@@ -394,11 +392,11 @@ cmd_install() {
   fi
 
   # FIRST, before any change: the undo tool next to the log. If this install
-  # stops anywhere, `<state>/ai-sandbox-undo all` reverses what it did. It
-  # stays there after an uninstall too (and does the final `purge`).
+  # stops anywhere, `<state>/ai-sandbox-undo last` reverses what it did. It
+  # stays there after an uninstall too (and does `uninstall --purge`).
   _act_init
   act_keep_undo "$SRC/$P_SRC_UNDO" "$SRC"
-  echo "undo:       $(act_state_dir)/$P_UNDO all    (reverses this install, even if it stops half-way)"
+  echo "undo:       $(act_state_dir)/$P_UNDO last    (reverses this install, even if it stops half-way)"
 
   act_mkdir "$BIN" 755
   act_mkdir "$LIBDIR" 755
@@ -453,14 +451,29 @@ cmd_install() {
   fi
 }
 
+# uninstall [--purge]: --purge then undoes every logged change and deletes
+# the log, backups and the empty folders it made (done by the undo copy next
+# to the log: by then this program is gone). Your tools' own data stays.
 cmd_uninstall() {
-  local rc
+  local rc purge=no
+  case ${1:-} in
+    "") ;; --purge) purge=yes ;;
+    *) die "usage: $P_ADMIN uninstall [--purge]" ;;
+  esac
   pick_mode
   if (( EUID == 0 )); then
     echo "Removing the system install. Users should first run:  $P_ADMIN remove --all"
     echo "(otherwise their wrapped tools point to a missing $P_NAME and won't start)."
+  fi
+  if [[ $purge == yes ]]; then
+    echo "--purge: uninstall, then undo EVERY logged change (wrappers, shell hooks, config,"
+    echo "folders), then delete the log and backups: no undo afterwards. Changes you made"
+    echo "since are kept (and stop the purge). Your tools' own data stays."
+    ask_yn "Purge everything?" n || return 0
+  elif (( EUID == 0 )); then
     ask_yn "Continue?" n || return 0
-  else
+  fi
+  if (( EUID != 0 )); then
     [[ -x $USR_BIN/$P_NAME ]] || [[ ! -x $SYS_BIN/$P_NAME ]] \
       || die "this is a system install: root removes it. To stop using it yourself: $P_ADMIN remove --all"
     for_wrapped unwrap_original
@@ -476,12 +489,17 @@ cmd_uninstall() {
     else echo "kept:       $SECRETS_CONF (you edited it; delete by hand: rm -r $(dirname "$SECRETS_CONF"))"; fi
   fi
 
-  if (( EUID != 0 )); then
+  if (( EUID != 0 )) && [[ $purge == no ]]; then   # (--purge: undo removes it)
     if ask_yn "Also delete your config in $CONF?" n; then act_rm "$CONF"; else echo "kept:       $CONF"; fi
   fi
   act_rm "$BIN/$P_ADMIN"
   echo "Uninstalled. The tools' own data (their folders in your home) is untouched."
-  echo "Changed your mind?  $(act_state_dir)/$P_UNDO last"
+  local undo; undo=$(act_state_dir)/$P_UNDO
+  if [[ $purge == yes ]]; then
+    [[ -x $undo ]] || die "no undo tool at $undo: can't purge"
+    echo; exec "$undo" -y _purge
+  fi
+  echo "Changed your mind?  $undo last"
 }
 
 # -----------------------------------------------------------------------------
@@ -892,16 +910,15 @@ cmd_remove() {
   conf_tools "$TOOLS" | grep -qx -- "$name" || die "'$name' is not configured"
   # rename mode: put the real program back first
   conf_load "$TOOLS" "$name" || true
-  local i tf
-  tf=$(conf_file_of "$TOOLS" "$name"); [[ -n $tf ]] || tf=$TOOLS   # tools.conf or an include
+  local i
   for i in "${!T_WRAPS[@]}"; do unwrap_original "$name" "${T_WRAPS[i]}" "${T_EXECS[i]}"; done
   # keep every line except those from "[name]" up to the next "[section]"
-  act_write "$tf" keep < <(awk -v sec="[$name]" '
+  act_write "$TOOLS" keep < <(awk -v sec="[$name]" '
     { t = $0; gsub(/^[ \t]+|[ \t]+$/, "", t) }
     t ~ /^\[.*\]$/ { skip = (t == sec) }
     !skip
-  ' "$tf")
-  echo "removed [$name] from $(_show "$tf") (undo: $P_UNDO last)"
+  ' "$TOOLS")
+  echo "removed [$name] from $(_show "$TOOLS") (undo: $P_UNDO last)"
   [[ -z $T_POLICY$T_SECRETS ]] || echo "Its own files are kept: ${T_POLICY:+$(_show "$T_POLICY") }${T_SECRETS:+$(_show "$T_SECRETS")}"
   echo "Its data is untouched; '$name' now runs unsandboxed again."
 }
@@ -966,12 +983,11 @@ sec_show() {     # the section's settings, without comments and blank lines
 g() { conf_global "$TOOLS" "$1"; echo "${REPLY:-none} (global)"; }   # g KEY -> its global value, for the menu
 
 update_tool() {
-  local name=$1 s e l x p ans key tmp TF
+  local name=$1 s e l x p ans key tmp
   conf_tools "$TOOLS" | grep -qx -- "$name" || die "'$name' is not configured (add it with: $P_ADMIN add)"
-  TF=$(conf_file_of "$TOOLS" "$name"); [[ -n $TF ]] || TF=$TOOLS   # tools.conf or an include
-  read -r s e < <(sec_bounds "$TF" "$name")
+  read -r s e < <(sec_bounds "$TOOLS" "$name")
   local -a SEC=() before=() idx=() items=()
-  mapfile -t SEC < <(sed -n "$((s + 1)),${e}p" "$TF")
+  mapfile -t SEC < <(sed -n "$((s + 1)),${e}p" "$TOOLS")
   before=("${SEC[@]}")
   secrets_load "$(installed_lib)"
 
@@ -1074,14 +1090,14 @@ update_tool() {
            echo "nothing changed"; return 0
          fi
          tmp=$(mktemp)
-         { head -n "$s" "$TF"; printf '%s\n' "${SEC[@]}"; tail -n +"$((e + 1))" "$TF"; } > "$tmp"
+         { head -n "$s" "$TOOLS"; printf '%s\n' "${SEC[@]}"; tail -n +"$((e + 1))" "$TOOLS"; } > "$tmp"
          # same check as at every start
          if ! conf_load "$tmp" "$name"; then rm -f "$tmp"; echo "  refused (see above): change it and save again"; continue; fi
          echo
-         diff -u --label "before" --label "after" "$TF" "$tmp" | tail -n +3 || true
+         diff -u --label "before" --label "after" "$TOOLS" "$tmp" | tail -n +3 || true
          echo
-         if ! ask_yn "Save this to $(_show "$TF")?" y; then rm -f "$tmp"; continue; fi
-         act_write "$TF" keep < "$tmp" || { rm -f "$tmp"; die "could not write $TF"; }
+         if ! ask_yn "Save this to $(_show "$TOOLS")?" y; then rm -f "$tmp"; continue; fi
+         act_write "$TOOLS" keep < "$tmp" || { rm -f "$tmp"; die "could not write $TOOLS"; }
          rm -f "$tmp"
          echo "saved [$name] (undo: $P_UNDO last). It applies from the next start of '$name'."
          return 0 ;;
@@ -1196,7 +1212,7 @@ act_begin "$P_ADMIN $*"
 trap shared_hints_flush EXIT      # "PATH is shared with [a,b]" hints: the last lines
 case "${1:-}" in
   install)   cmd_install ;;   # internal: what install.sh runs (source folder only)
-  uninstall) cmd_uninstall ;;
+  uninstall) shift; cmd_uninstall "${1:-}" ;;
   add)       shift; cmd_add "${1:-}" ;;
   remove)    shift; cmd_remove "${1:-}" ;;
   update)    shift; cmd_update "${1:-}" ;;

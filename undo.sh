@@ -5,9 +5,7 @@
 #   ai-sandbox-undo            what can still be undone: each run + its changes
 #   ai-sandbox-undo last       undo the newest run
 #   ai-sandbox-undo RUN        undo one run (id from the list)
-#   ai-sandbox-undo all        undo everything, newest first
-#   ai-sandbox-undo purge      after `all`: delete the log, backups and this tool
-#                              (before `all`: only drops backups of undone runs)
+#   (remove everything, log included:  ai-sandbox-admin uninstall --purge)
 #
 #   -n  dry run    -f  undo even what changed since (saved first)    -y  don't ask
 #
@@ -295,40 +293,30 @@ do_undo() {             # do_undo RUN...
     total=$((total + rc))
   done
   if (( total )); then
-    echo; echo "$total change(s) skipped (see warnings). They stay in 'list'."
-    echo "Force them (the current versions are saved first):  $STATE/$P_UNDO -f last"
+    echo; echo "$total change(s) skipped (see warnings). They stay in the list."
+    [[ ${PURGING:-0} == 1 ]] || echo "Force them (the current versions are saved first):  $STATE/$P_UNDO -f last"
     return 1
   fi
   (( DRY )) || echo "Done."
 }
 
-prune() {               # drop the backups of runs that are fully undone
-  local run s freed=0
-  local -a F
-  for run in "${RUNS[@]}"; do
-    (( $(open_count "$run") == 0 )) || continue
-    for ((s = 1; s <= ${R_N[$run]}; s++)); do
-      IFS=$'\t' read -ra F <<<"${LINE[$run:$s]}"
-      case ${F[3]} in replace|remove) ;; *) continue ;; esac
-      local b=${F[5]:-}
-      [[ $b == "$STATE/$P_STATE_BACKUPS/"* ]] && exists "$b" || continue
-      P=(); if [[ ${F[2]} == sudo && $EUID -ne 0 ]]; then P=("$P_SUDO"); fi
-      if (( DRY )); then echo "would delete $b"; else "${P[@]}" rm -rf "$b"; fi
-      freed=$((freed + 1))
-    done
-  done
-  echo "$freed backup(s) removed."
-}
-
+# _purge — internal: `ai-sandbox-admin uninstall --purge` runs it from the
+# copy next to the log, after the uninstall. Undoes every run, then deletes
+# the state folder (log, backups, error log, this tool), the aisup log and
+# every EMPTY folder the sandbox created. If a change had to be skipped
+# (yours: changed since), nothing is deleted, so nothing is lost.
 cmd_purge() {
-  local run s n=0 d
-  local -a F dirs=()
-  for run in "${RUNS[@]}"; do n=$((n + $(open_count "$run"))); done
-  if (( n && ! FORCE )); then
-    echo "$n change(s) are not undone yet, so only the backups of undone runs go."
-    echo "(Full purge: '$P_UNDO all' first, or -f to forget them.)"
-    prune; return
+  local run s d
+  local -a todo F dirs=()
+  mapfile -t todo < <(open_runs)
+  if (( ${#todo[@]} )) && ! PURGING=1 do_undo "${todo[@]}"; then
+    echo
+    echo "Not purged: the changes skipped above were changed since (by you or an update)."
+    echo "The log stays, nothing is lost. See them:  $STATE/$P_UNDO"
+    echo "Force them and finish the purge:           $STATE/$P_UNDO -f _purge"
+    return 1
   fi
+  (( ! DRY )) || return 0
   # empty folders the sandbox created (their mkdir was undone or kept as "not
   # ours"), and the parents of the state folder itself
   for run in "${RUNS[@]}"; do
@@ -340,21 +328,15 @@ cmd_purge() {
   if [[ -f $STATE/$P_STATE_CREATED ]]; then
     while IFS= read -r d; do dirs+=("-"$'\t'"$d"); done < "$STATE/$P_STATE_CREATED"
   fi
-  local alog=""
-  if (( EUID != 0 )); then alog=$P_AISUP_LOG; fi
-  echo "Will delete: $STATE (log, backups, this undo tool)${alog:+ and $alog}"
-  echo "and then every EMPTY folder the sandbox created. After this, undo is no longer possible."
-  confirm "Purge?" || { echo "nothing done"; return 0; }
-  (( DRY )) && return 0
-  [[ -z $alog || ! -f $alog ]] || { rm -f "$alog"; echo "  deleted:  $alog"; }
-  rm -rf "$STATE"; echo "  deleted:  $STATE"
+  if (( EUID != 0 )) && [[ -f $P_AISUP_LOG ]]; then rm -f "$P_AISUP_LOG"; echo "  deleted:  $P_AISUP_LOG"; fi
+  rm -rf "$STATE"; echo "  deleted:  $STATE (log, backups, undo)"
   # deepest first
   while IFS=$'\t' read -r priv d; do
     [[ -n $d && -d $d && ! -L $d ]] || continue
     P=(); if [[ $priv == sudo && $EUID -ne 0 ]]; then P=("$P_SUDO"); fi
     if "${P[@]}" rmdir "$d" 2>/dev/null; then echo "  removed:  $d/"; fi
   done < <(printf '%s\n' "${dirs[@]}" | awk -F'\t' '{ print split($2, a, "/") "\t" $0 }' | sort -rn | uniq | cut -f2-)
-  echo "Purged."
+  echo "Purged: everything the sandbox made is gone."
 }
 
 # -----------------------------------------------------------------------------
@@ -367,17 +349,11 @@ case $cmd in
       [[ -n $run ]] || continue
       found=1; show_run "$run"; echo
     done < <(open_runs)
-    if (( found )); then echo "Undo with:  $P_UNDO last | <RUN> | all"
+    if (( found )); then echo "Undo with:  $P_UNDO last | <RUN>"
     else echo "(nothing left to undo)"; fi
     ;;
   last) load; r=$(pick_run last) || exit 1; do_undo "$r" ;;
-  all)
-    load
-    mapfile -t todo < <(open_runs)
-    (( ${#todo[@]} )) || { echo "nothing left to undo"; exit 0; }
-    do_undo "${todo[@]}"
-    ;;
-  purge) load; cmd_purge ;;
+  _purge) load; cmd_purge ;;   # internal: ai-sandbox-admin uninstall --purge
   help) usage ;;
   *)    load; r=$(pick_run "$cmd") || exit 1; do_undo "$r" ;;   # a RUN id
 esac

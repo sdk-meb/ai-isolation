@@ -1,6 +1,6 @@
 # completion.zsh — zsh TAB completion for the launcher, the admin and undo.
-# Sourced by shell-hook.sh in zsh. Tool names come from the admin (it knows
-# tools.conf and its includes), run ids from undo: nothing is parsed twice.
+# Sourced by shell-hook.sh in zsh. Tool names come from the admin, run ids
+# from undo: nothing is parsed twice.
 
 _AIS_LAUNCHER=""   # written by install: full paths of the three programs
 _AIS_ADMIN=""
@@ -25,10 +25,10 @@ _ais_complete() {
            'check:test the sandbox walls here' 'uninstall:remove the programs')
         _describe -t commands command c
       elif (( CURRENT == 3 )); then
-        _ais_tools; c=($reply)
         case ${words[2]} in
-          remove) c+=('--all:every tool') ;;
-          update) c+=('secrets:the secrets rules') ;;
+          remove)    _ais_tools; c=($reply '--all:every tool') ;;
+          update)    _ais_tools; c=($reply 'secrets:the secrets rules') ;;
+          uninstall) c=('--purge:and every trace: undo all, delete the log') ;;
           *) return 1 ;;
         esac
         _describe -t tools tool c
@@ -42,7 +42,7 @@ _ais_complete() {
         opts=('-n:dry run' '-f:force: undo what changed since' "-y:don't ask" '-h:help')
         _describe -t options option opts
       else
-        c=('last:undo the newest run' 'all:undo everything' 'purge:delete log and backups (after all)')
+        c=('last:undo the newest run')
         # runs still open: "RUN  DATE TIME  USER  COMMAND"
         c+=(${(f)"$("$_AIS_UNDO" 2>/dev/null \
             | sed -nE 's/^([0-9]{8}-[0-9]{6}-[0-9]+)  ([^ ]+ [^ ]+)  [^ ]+  (.*)$/\1:\2  \3/p')"})

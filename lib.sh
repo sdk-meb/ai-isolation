@@ -100,14 +100,12 @@ tildify() {
 }
 
 # =============================================================================
-# Extra config files, named in tools.conf. All of them live in YOUR config
+# A tool's own config files, named in tools.conf. They live in YOUR config
 # folder (P_USER_CONF): private, never visible inside a sandbox, protected
 # from rw like tools.conf itself.
-#   include = FILE   (above the first [section]) more [sections] from FILE,
-#                    shared by everything exactly like tools.conf
-#   policy  = FILE   (in a [section]) this tool's exec rules, INSTEAD of policy.conf
-#   secrets = FILE   (in a [section]) this tool's secrets rules, INSTEAD of your
-#                    secrets.conf (the built-in list and the admin's stay)
+#   policy  = FILE   this tool's exec rules, INSTEAD of policy.conf
+#   secrets = FILE   this tool's secrets rules, INSTEAD of your secrets.conf
+#                    (the built-in list and the admin's stay)
 # =============================================================================
 # conf_ref NAME  ->  the full path of config file NAME, or an error message
 #   (status 1). NAME = a file name in the config folder (sub-folders ok);
@@ -124,68 +122,24 @@ conf_ref() {
   printf '%s' "$p"
 }
 
-# conf_read FILE  ->  reads FILE and every file it includes (recursively,
-# each once). Sets CONF_FILES (array of paths, FILE first) and CONF_TEXT (all
-# of them, each after a line "@file PATH": a new file, no section open).
-# Status 1 + message on stderr if an include is wrong. With CONF_CACHE=1 (the
-# launcher, which never writes the config) each FILE is read once per run.
-declare -gA _CONF_TEXT=() _CONF_FILES=()
+# conf_read FILE  ->  CONF_TEXT = the text of FILE (empty if missing). With
+# CONF_CACHE=1 (the launcher, which never writes the config) it is read once.
+declare -gA _CONF_TEXT=()
 conf_read() {
-  local key=$1
-  if [[ ${CONF_CACHE:-0} == 1 && -n ${_CONF_TEXT[$key]+x} ]]; then
-    CONF_TEXT=${_CONF_TEXT[$key]}; mapfile -t CONF_FILES <<<"${_CONF_FILES[$key]}"; return 0
-  fi
-  local -A seen=()
-  CONF_FILES=() CONF_TEXT=""
-  _conf_read() {
-    local f=$1 line p section=no
-    [[ -z ${seen[$f]:-} ]] || return 0
-    seen[$f]=1
-    CONF_FILES+=("$f"); CONF_TEXT+="@file $f"$'\n'
-    [[ -f $f ]] || return 0
-    local -a inc=()
-    while IFS= read -r line || [[ -n $line ]]; do
-      CONF_TEXT+=$line$'\n'
-      strip "${line%%#*}"; line=$REPLY
-      if [[ $line =~ ^\[([A-Za-z0-9_-]+)\]$ ]]; then section=yes; continue; fi
-      [[ $line == *=* ]] || continue
-      strip "${line%%=*}"; [[ $REPLY == include ]] || continue
-      if [[ $section == yes ]]; then echo "${f##*/}: 'include' must be above the first [section]" >&2; return 1; fi
-      strip "${line#*=}"
-      p=$(conf_ref "$REPLY") || { echo "${f##*/}: include $p" >&2; return 1; }
-      inc+=("$p")
-    done < "$f"
-    for p in "${inc[@]}"; do _conf_read "$p" || return 1; done
-  }
-  _conf_read "$(readlink -m -- "$1")" || return 1
-  if [[ ${CONF_CACHE:-0} == 1 ]]; then
-    _CONF_TEXT[$key]=$CONF_TEXT; _CONF_FILES[$key]=$(printf '%s\n' "${CONF_FILES[@]}")
-  fi
+  if [[ ${CONF_CACHE:-0} == 1 && -n ${_CONF_TEXT[$1]+x} ]]; then CONF_TEXT=${_CONF_TEXT[$1]}; return 0; fi
+  CONF_TEXT=""
+  [[ ! -f $1 ]] || CONF_TEXT=$(<"$1")
+  if [[ ${CONF_CACHE:-0} == 1 ]]; then _CONF_TEXT[$1]=$CONF_TEXT; fi
 }
 
-# conf_files FILE  ->  FILE, then every file it includes, one per line
-conf_files() { conf_read "$1" || return 1; printf '%s\n' "${CONF_FILES[@]}"; }
-
-# conf_file_of FILE NAME  ->  the file (FILE or one it includes) holding [NAME]
-conf_file_of() {
-  local line f=""
-  conf_read "$1" || return 1
-  while IFS= read -r line; do
-    if [[ $line == "@file "* ]]; then f=${line#@file }; continue; fi
-    strip "${line%%#*}"
-    if [[ $REPLY == "[$2]" ]]; then printf '%s\n' "$f"; return 0; fi
-  done <<<"$CONF_TEXT"
-}
-
-# conf_global FILE KEY  ->  REPLY = the global value of KEY (the last global
-# line of it, above the first [section] of FILE or an include), or ""
+# conf_global FILE KEY  ->  REPLY = the global value of KEY (its last line
+# above the first [section]), or ""
 conf_global() {
   local line sec=no
   REPLY=""
-  conf_read "$1" || return 0
+  conf_read "$1"
   local v=""
   while IFS= read -r line; do
-    if [[ $line == "@file "* ]]; then sec=no; continue; fi
     strip "${line%%#*}"; line=$REPLY
     if [[ $line == "["* ]]; then sec=yes; continue; fi
     [[ $sec == no ]] || continue
@@ -195,10 +149,10 @@ conf_global() {
   REPLY=$v
 }
 
-# conf_tools FILE  ->  every [section] name (FILE and its includes), one per line
+# conf_tools FILE  ->  every [section] name, one per line
 conf_tools() {
   local line
-  conf_read "$1" || return 0
+  conf_read "$1"
   while IFS= read -r line; do
     strip "$line"
     if [[ $REPLY =~ ^\[([A-Za-z0-9_-]*)\]$ ]]; then printf '%s\n' "${BASH_REMATCH[1]}"; fi
@@ -296,9 +250,8 @@ conf_load() {
   T_EXEC="" T_TYPE="" T_PROJECT="" T_AISUP="" T_WRAPPED="" T_EXECNEWEST="" T_POLICY="" T_SECRETS=""
   T_EXECS=() T_WRAPS=() T_RUNS=() T_ARGS=() T_RO=() T_RW=() T_RWFILE=() T_ENVSET=() T_ENVPASS=() T_EXECALLOW=()
 
-  conf_read "$file" || return 2                    # a wrong include
+  conf_read "$file"
   while IFS= read -r raw; do
-    if [[ $raw == "@file "* ]]; then cur=${raw##*/}; section=""; n=0; continue; fi
     n=$((n + 1))
     strip "${raw%%#*}"; line=$REPLY                # drop comments + spaces
     [[ -n $line ]] || continue
@@ -319,10 +272,6 @@ conf_load() {
       strip "${line%%=*}"; key=$REPLY
       strip "${line#*=}"; val=$REPLY
     else key=$line val=""; fi                      # `key` alone = `key =`
-    if [[ $key == include ]]; then
-      [[ -z $section ]] || { conf_err "$cur:$n: 'include' must be above the first [section]"; return 2; }
-      continue
-    fi
     [[ $CONF_KEYS == *" $key "* ]] || { conf_err "$cur:$n: unknown key '$key' (see the top of $P_TOOLS_FILE)"; return 2; }
     if [[ -z $section ]]; then                     # global
       [[ $CONF_GLOBAL == *" $key "* ]] || { conf_err "$cur:$n: '$key' can't be global: it belongs in a tool's [section]"; return 2; }
@@ -510,9 +459,8 @@ touches_secret() {     # touches_secret PATH -> prints the secret it would expos
 # line: the data dirs each tool owns
 conf_data_paths() {
   local line section=""
-  conf_read "$1" || return 0
+  conf_read "$1"
   while IFS= read -r line; do
-    if [[ $line == "@file "* ]]; then section=""; continue; fi
     strip "${line%%#*}"; line=$REPLY
     if [[ $line =~ ^\[([A-Za-z0-9_-]+)\]$ ]]; then section=${BASH_REMATCH[1]}; continue; fi
     [[ -n $section && $line == *=* ]] || continue
@@ -675,7 +623,7 @@ list_tools() {
   [[ -z ${used[orphan]:-} ]]     || echo "  orphan      real program gone (package removed?): $P_ADMIN remove <tool>"
   [[ -z ${used[missing]:-} ]]    || echo "  missing     the program is not installed"
   [[ -z ${used[removed]:-} ]]    || echo "  removed     taken out with '$P_ADMIN remove' (its data is kept)"
-  [[ -z ${used[broken]:-} ]]     || echo "  broken      error in $P_TOOLS_FILE or a file it names (include, policy, secrets)"
+  [[ -z ${used[broken]:-} ]]     || echo "  broken      error in $P_TOOLS_FILE or a file it names (policy, secrets)"
   return 0
 }
 
@@ -722,7 +670,7 @@ act_state_dir() {
 act_begin() { ACT_DESC=$*; ACT_RUN=""; ACT_SEQ=0; ACT_DIR=$(act_state_dir); }
 
 # the state folder itself; the parents it had to create are remembered in
-# created-dirs, so `ai-sandbox-undo purge` can remove them at the very end
+# created-dirs, so `ai-sandbox-admin uninstall --purge` can remove them at the end
 _act_state_mk() {
   local d=$ACT_DIR p
   local -a made=()
@@ -916,12 +864,13 @@ newest_of() {
 # tty_fix: undo what a program that crashed in raw mode leaves behind (no
 # echo, Enter = ^M, keys not delivered), so prompts (ours and sudo's) work.
 # Only these bits: your own stty settings (e.g. -ixon) stay.
-tty_fix() { stty echo icanon icrnl isig opost onlcr </dev/tty 2>/dev/null || true; }
+tty_fix() { { stty echo icanon icrnl isig opost onlcr </dev/tty; } 2>/dev/null || true; }
 
 # tty_read VAR [PROMPT]: read one line from the keyboard (readline: arrows,
 # backspace, Ctrl-U, paste and UTF-8 all work), after tty_fix. Echo goes to the terminal, never into a $(...) of the caller.
 tty_read() {
   local _l _rc=0
+  { : </dev/tty; } 2>/dev/null || { printf -v "$1" ''; return 1; }   # no terminal
   tty_fix
   IFS= read -e -r -p "${2:-}" _l </dev/tty >/dev/tty 2>/dev/tty || _rc=$?
   printf -v "$1" '%s' "$_l"

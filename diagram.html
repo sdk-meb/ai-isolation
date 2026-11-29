@@ -160,7 +160,7 @@ td:first-child { font-family: var(--mono); font-weight: 500; white-space: nowrap
       <span><i class="sw back"></i>undo the wrapping, keep config</span>
       <span><i class="sw auto"></i>happens outside ai-sandbox</span>
     </div>
-    <p class="note">Every change above is logged in <code>actions.log</code> with a backup, so <code>ai-sandbox-undo last</code> reverses the most recent command and <code>ai-sandbox-undo all</code> reverses everything back to before <code>install</code>.</p>
+    <p class="note">Every change above is logged in <code>actions.log</code> with a backup, so <code>ai-sandbox-undo last</code> reverses the most recent command and <code>ai-sandbox-admin uninstall --purge</code> reverses everything back to before <code>install</code>.</p>
   </section>
 
   <section class="panel">
@@ -176,7 +176,7 @@ td:first-child { font-family: var(--mono); font-weight: 500; white-space: nowrap
         <tr><td>remove --all</td><td><span class="pill p-r">kept</span></td><td><span class="pill p-x">restores</span> all</td><td class="dash">—</td><td>Run <code>list</code> later to wrap everything again.</td></tr>
         <tr><td>list</td><td><span class="pill p-r">reads</span></td><td><span class="pill p-w">wraps</span> / re-wraps all listed</td><td class="dash">—</td><td>Asks before a first rename, then shows each tool's status. Use after editing <code>tools.conf</code>. The shell hook does the re-wrap part quietly at every new shell.</td></tr>
         <tr><td>check</td><td><span class="pill p-r">reads</span></td><td class="dash">—</td><td class="dash">—</td><td>Wall tests from the current directory.</td></tr>
-        <tr><td>ai-sandbox-undo</td><td colspan="3"><span class="pill p-x">reverses</span> what the chosen runs changed</td><td>no argument lists, then <code>last</code>, <code>&lt;RUN&gt;</code>, <code>all</code>; <code>purge</code> deletes the log itself.</td></tr>
+        <tr><td>ai-sandbox-undo</td><td colspan="3"><span class="pill p-x">reverses</span> what the chosen runs changed</td><td>no argument lists, then <code>last</code> or <code>&lt;RUN&gt;</code>; <code>ai-sandbox-admin uninstall --purge</code> undoes everything and deletes the log itself.</td></tr>
       </tbody>
     </table>
     </div>
