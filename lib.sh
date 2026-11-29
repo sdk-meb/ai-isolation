@@ -82,7 +82,7 @@ paths_load() {
              runtime-dir aisup-log desktop-user bwrap dialog \
              sudo cc cc-flags cc-libs seccomp-header inside-marker inside-io inside-path \
              inside-shell host-ro host-links host-ro-try home-ro-try pass-env gui-dev-try \
-             gui-ro refuse-project running-title lock-suffix search-dirs desktop-dirs home-scan aliases check-dns-host; do
+             gui-ro refuse-project error-title error-log lock-suffix search-dirs desktop-dirs home-scan aliases check-dns-host; do
     var=P_${key//-/_}; var=${var^^}
     [[ -n ${!var:-} ]] || { echo "$file: missing key '$key'" >&2; return 1; }
   done
@@ -187,11 +187,85 @@ conf_tools() {
   done <<<"$CONF_TEXT"
 }
 
-# conf_load FILE NAME  ->  fills the T_* variables from section [NAME]
-#   returns 0 = found, 1 = no such section, 2 = syntax error
-conf_load() {
-  local file=$1 want=$2 line key val section="" found=1 cur=${1##*/} where=""
+# conf_err MSG  ->  a config error: on stderr (once per run) and appended to
+# the error log in your state folder (if it exists), with time and program.
+declare -gA _CONF_ERR_SEEN=()
+conf_err() {
+  [[ -z ${_CONF_ERR_SEEN[$1]:-} ]] || return 0
+  _CONF_ERR_SEEN[$1]=1
+  echo "${P_NAME}: config error: $1" >&2
+  err_log "$1"
+}
+# err_log MSG  ->  append to <user-state>/<error-log>, unless it is the same
+# as the last entry (the shell hook would repeat it at every shell start)
+err_log() {
+  local f=$P_USER_STATE/$P_ERROR_LOG last=""
+  [[ -d $P_USER_STATE ]] || return 0
+  [[ ! -f $f ]] || last=$(tail -n 1 -- "$f" 2>/dev/null) || true
+  [[ ${last##*$'\t'} != "$1" ]] || return 0
+  printf '%(%F %T)T\t%s\t%s\n' -1 "${0##*/}" "$1" >> "$f" 2>/dev/null || true
+}
+
+# Keys a tool may set, and which of them may also be GLOBAL (a default for
+# every tool, written above the first [section]; a tool's own line wins).
+CONF_KEYS=" exec wrapped exec-newest type project aisup args env-set env-pass exec-allow ro rw rw-file runs policy secrets "
+CONF_GLOBAL=" type project aisup args env-set env-pass exec-allow ro rw rw-file policy secrets "
+CONF_ONCE=" exec-newest type project aisup policy secrets "     # at most one line each
+
+# conf_set KEY VALUE  ->  checks VALUE against the rule of KEY and adds it to
+# the T_* variables; status 1 with REPLY = what is wrong. Uses CONF_SECS
+# (every [section] name) for `runs`.
+conf_set() {
+  local k=$1 raw=$2 v w
   local -a words
+  [[ -n $raw ]] || { REPLY="has no value"; return 1; }
+  home_of "$raw"; v=$REPLY
+  case $k in
+    exec|wrapped|exec-newest|ro|rw|rw-file|project)
+      if [[ $k == project && $v == cwd ]]; then :
+      elif [[ $v != /* ]]; then REPLY="'$raw' is not a full path (use /... or ~/...)"; return 1
+      elif [[ $v == *[$'\t\n']* ]]; then REPLY="a path with a tab"; return 1; fi ;;
+  esac
+  case $k in
+    exec)        T_EXECS+=("$v"); [[ -n $T_EXEC ]] || T_EXEC=$v ;;
+    wrapped)     T_WRAPS+=("$v"); [[ -n $T_WRAPPED ]] || T_WRAPPED=$v ;;
+    exec-newest) T_EXECNEWEST=$v ;;
+    project)     T_PROJECT=$v ;;
+    ro)          T_RO+=("$v") ;;
+    rw)          T_RW+=("$v") ;;
+    rw-file)     T_RWFILE+=("$v") ;;
+    type)  [[ $v == cli || $v == gui ]] || { REPLY="must be cli or gui"; return 1; }; T_TYPE=$v ;;
+    aisup) [[ $v == yes || $v == no ]]  || { REPLY="must be yes or no"; return 1; };  T_AISUP=$v ;;
+    args)        read -ra words <<<"$v"; T_ARGS+=("${words[@]}") ;;
+    env-set)     [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || { REPLY="use NAME=VALUE"; return 1; }
+                 T_ENVSET+=("$v") ;;
+    env-pass)    read -ra words <<<"$v"
+                 for w in "${words[@]}"; do
+                   [[ $w =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { REPLY="'$w' is not a variable name"; return 1; }
+                 done
+                 T_ENVPASS+=("${words[@]}") ;;
+    exec-allow)  [[ $v == /* || $v == '*'* ]] || { REPLY="a glob of full paths (/... or *...)"; return 1; }
+                 T_EXECALLOW+=("$v") ;;
+    runs)        read -ra words <<<"${v//,/ }"
+                 for w in "${words[@]}"; do
+                   [[ " $CONF_SECS " == *" $w "* ]] || { REPLY="no tool [$w]"; return 1; }
+                 done
+                 T_RUNS+=("${words[@]}") ;;
+    policy|secrets)
+                 w=$(conf_ref "$raw") || { REPLY=$w; return 1; }
+                 if [[ $k == policy ]]; then T_POLICY=$w; else T_SECRETS=$w; fi ;;
+    *) REPLY="unknown key (see the top of $P_TOOLS_FILE)"; return 1 ;;
+  esac
+}
+
+# conf_load FILE NAME  ->  fills the T_* variables from section [NAME], with
+# the global lines (above the first [section] of each file) for every key the
+# tool doesn't set itself. Every line is checked; errors go through conf_err.
+#   returns 0 = found, 1 = no such section, 2 = error
+conf_load() {
+  local file=$1 want=$2 raw line key val section="" found=1 cur=${1##*/} where="" n=0 k loc
+  local -A glob=() mine=()               # key -> "LOC<US>VALUE" lines
+  local CONF_SECS=" " US=$'\x1f'
 
   # defaults
   # exec/wrapped may repeat (several programs of one tool), paired in order:
@@ -200,55 +274,58 @@ conf_load() {
   T_EXEC="" T_TYPE=cli T_PROJECT=cwd T_AISUP=no T_WRAPPED="" T_EXECNEWEST="" T_POLICY="" T_SECRETS=""
   T_EXECS=() T_WRAPS=() T_RUNS=() T_ARGS=() T_RO=() T_RW=() T_RWFILE=() T_ENVSET=() T_ENVPASS=() T_EXECALLOW=()
 
-  conf_read "$file" || return 2                    # a wrong include: syntax error
-  while IFS= read -r line; do
-    if [[ $line == "@file "* ]]; then cur=${line##*/}; section=""; continue; fi
-    strip "${line%%#*}"; line=$REPLY               # drop comments + spaces
-    [[ -z $line ]] && continue
+  conf_read "$file" || return 2                    # a wrong include
+  while IFS= read -r raw; do
+    if [[ $raw == "@file "* ]]; then cur=${raw##*/}; section=""; n=0; continue; fi
+    n=$((n + 1))
+    strip "${raw%%#*}"; line=$REPLY                # drop comments + spaces
+    [[ -n $line ]] || continue
 
-    if [[ $line =~ ^\[([A-Za-z0-9_-]+)\]$ ]]; then  # [section]
-      section=${BASH_REMATCH[1]}
+    if [[ $line == "["* ]]; then                   # [section]
+      [[ $line =~ ^\[([A-Za-z0-9_-]+)\]$ ]] \
+        || { conf_err "$cur:$n: bad section name '$line' (letters, digits, _ and - only)"; return 2; }
+      section=${BASH_REMATCH[1]}; CONF_SECS+="$section "
       if [[ $section == "$want" ]]; then
-        if (( found == 0 )); then echo "[$want] is defined twice ($where and $cur)" >&2; return 2; fi
+        if (( found == 0 )); then conf_err "$cur:$n: [$want] is defined twice (first in $where)"; return 2; fi
         found=0 where=$cur
       fi
       continue
     fi
-    [[ $section == "$want" ]] || continue
+    [[ -z $section || $section == "$want" ]] || continue
 
-    if [[ $line != *=* ]]; then echo "$cur [$want]: bad line: $line" >&2; return 2; fi
+    if [[ $line != *=* ]]; then conf_err "$cur:$n: not 'key = value': $line"; return 2; fi
     strip "${line%%=*}"; key=$REPLY
-    strip "${line#*=}"; home_of "$REPLY"; val=$REPLY
-
-    case $key in
-      policy|secrets)
-        strip "${line#*=}"
-        val=$(conf_ref "$REPLY") || { echo "$cur [$want]: $key $val" >&2; return 2; }
-        if [[ $key == policy ]]; then T_POLICY=$val; else T_SECRETS=$val; fi ;;
-      include)    echo "$cur [$want]: 'include' must be above the first [section]" >&2; return 2 ;;
-      exec)       T_EXECS+=("$val"); [[ -n $T_EXEC ]] || T_EXEC=$val ;;
-      type)       T_TYPE=$val ;;
-      project)    T_PROJECT=$val ;;
-      aisup)      T_AISUP=$val ;;
-      wrapped)    T_WRAPS+=("$val"); [[ -n $T_WRAPPED ]] || T_WRAPPED=$val ;;
-      exec-newest) T_EXECNEWEST=$val ;;
-      args)       read -ra words <<<"$val"; T_ARGS+=("${words[@]}") ;;
-      env-pass)   read -ra words <<<"$val"; T_ENVPASS+=("${words[@]}") ;;
-      ro)         T_RO+=("$val") ;;
-      rw)         T_RW+=("$val") ;;
-      rw-file)    T_RWFILE+=("$val") ;;
-      env-set)    T_ENVSET+=("$val") ;;
-      exec-allow) T_EXECALLOW+=("$val") ;;
-      runs)       read -ra words <<<"$val"; T_RUNS+=("${words[@]}") ;;
-      *) echo "$cur [$want]: unknown key '$key'" >&2; return 2 ;;
-    esac
+    strip "${line#*=}"; val=$REPLY
+    if [[ -z $section ]]; then                     # global
+      [[ $key != include ]] || continue
+      [[ $CONF_KEYS == *" $key "* ]] || { conf_err "$cur:$n: unknown key '$key'"; return 2; }
+      [[ $CONF_GLOBAL == *" $key "* ]] || { conf_err "$cur:$n: '$key' can't be global: it belongs in a tool's [section]"; return 2; }
+      glob[$key]+="$cur:$n$US$val"$'\n'
+    else
+      [[ $key != include ]] || { conf_err "$cur:$n: 'include' must be above the first [section]"; return 2; }
+      mine[$key]+="$cur:$n$US$val"$'\n'
+    fi
   done <<<"$CONF_TEXT"
-  if (( found == 0 && (${#T_EXECS[@]} > 1 || ${#T_WRAPS[@]} > 1) && ${#T_EXECS[@]} != ${#T_WRAPS[@]} )); then
-    echo "$where [$want]: ${#T_EXECS[@]} 'exec' but ${#T_WRAPS[@]} 'wrapped' lines — each wrapped program needs its own exec" >&2
+  (( found == 0 )) || return 1
+
+  for k in "${!glob[@]}"; do [[ -n ${mine[$k]+x} ]] || mine[$k]=${glob[$k]}; done
+  for k in "${!mine[@]}"; do
+    if [[ $CONF_ONCE == *" $k "* && ${mine[$k]} == *$'\n'?* ]]; then
+      conf_err "${mine[$k]%%"$US"*} [$want]: '$k' is set twice"; return 2
+    fi
+    while IFS=$US read -r loc val; do
+      [[ -n $loc ]] || continue
+      conf_set "$k" "$val" || { conf_err "$loc [$want]: $k = $val: $REPLY"; return 2; }
+    done <<<"${mine[$k]}"
+  done
+  # exec/wrapped were added key by key: keep their order (pairs) as written
+  [[ -n $T_EXEC ]] || { conf_err "$where [$want]: no 'exec =' line (the real program)"; return 2; }
+  if (( (${#T_EXECS[@]} > 1 || ${#T_WRAPS[@]} > 1) && ${#T_EXECS[@]} != ${#T_WRAPS[@]} )); then
+    conf_err "$where [$want]: ${#T_EXECS[@]} 'exec' but ${#T_WRAPS[@]} 'wrapped' lines — each wrapped program needs its own exec"
     return 2
   fi
-  if (( found == 0 )); then conf_shared_hints "$file" "$want"; fi
-  return $found
+  conf_shared_hints "$file" "$want"
+  return 0
 }
 
 # =============================================================================
@@ -801,13 +878,16 @@ newest_of() {
   printf '%s\n' "${all[@]}" | sort -V | tail -1
 }
 
+# tty_fix: undo what a program that crashed in raw mode leaves behind (no
+# echo, Enter = ^M, keys not delivered), so prompts (ours and sudo's) work.
+# Only these bits: your own stty settings (e.g. -ixon) stay.
+tty_fix() { stty echo icanon icrnl isig opost onlcr </dev/tty 2>/dev/null || true; }
+
 # tty_read VAR [PROMPT]: read one line from the keyboard (readline: arrows,
-# backspace, Ctrl-U, paste and UTF-8 all work). `stty sane` first, so a TUI
-# that crashed and left the terminal raw (no echo, Enter = ^M) can't eat the
-# input. Echo goes to the terminal, never into a $(...) of the caller.
+# backspace, Ctrl-U, paste and UTF-8 all work), after tty_fix. Echo goes to the terminal, never into a $(...) of the caller.
 tty_read() {
   local _l _rc=0
-  stty sane </dev/tty 2>/dev/null || true
+  tty_fix
   IFS= read -e -r -p "${2:-}" _l </dev/tty >/dev/tty 2>/dev/tty || _rc=$?
   printf -v "$1" '%s' "$_l"
   return $_rc

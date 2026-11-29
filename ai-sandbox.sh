@@ -18,6 +18,16 @@ LIB_DIR=""      # written by install: the installed lib folder (empty = source f
 LIB=${LIB_DIR:-$HERE}
 # shellcheck source=lib.sh
 source "$LIB/lib.sh"      # also loads paths.conf: every name and folder (P_*)
+# A refused start: on stderr, in the error log, and as a dialog when there is
+# no terminal to see it (a tool started from the menu would just not open).
+die() {
+  echo "$P_NAME: $*" >&2
+  err_log "$*"
+  if [[ ! -t 2 && -n ${WAYLAND_DISPLAY:-}${DISPLAY:-} ]] && command -v "$P_DIALOG" >/dev/null; then
+    "$P_DIALOG" --error --title "$P_ERROR_TITLE" --text "$*" 2>/dev/null || true
+  fi
+  exit 1
+}
 CONF_CACHE=1   # the launcher never writes the config: read it once
 CONF_HINTS=0   # "shared with [x]" hints: add/list show them, not every start
 
@@ -114,8 +124,9 @@ if [[ $NAME == "$P_TEST_PROFILE" ]]; then
   conf_load /dev/null "$NAME" || true
   T_EXEC=$P_INSIDE_SHELL
 else
-  conf_load "$TOOLS" "$NAME" \
-    || die "'$NAME' is not in $TOOLS (add it: $P_ADMIN add $NAME)"
+  rc=0; conf_load "$TOOLS" "$NAME" || rc=$?
+  (( rc != 1 )) || die "'$NAME' is not in $(_show "$TOOLS") (add it: $P_ADMIN add $NAME)"
+  (( rc == 0 )) || die "[$NAME] has config errors (above; also in $(_show "$P_USER_STATE/$P_ERROR_LOG"))"
 fi
 
 # a tool with several wrapped programs: run the one whose wrapper was called
@@ -139,7 +150,7 @@ if [[ -n $T_POLICY ]]; then conf_owned "$T_POLICY"; POLICY=$T_POLICY; fi
 RUNS_GUI=0
 for b in "${T_RUNS[@]}"; do
   [[ $b != "$NAME" ]] || continue
-  if ! got=$(conf_load "$TOOLS" "$b" 2>/dev/null && {
+  if ! got=$(conf_load "$TOOLS" "$b" && {
         printf 'type\t%s\n' "$T_TYPE"
         for x in "${T_RW[@]}";        do printf 'rw\t%s\n' "$x"; done
         for x in "${T_RWFILE[@]}";    do printf 'rw-file\t%s\n' "$x"; done
@@ -147,7 +158,7 @@ for b in "${T_RUNS[@]}"; do
         for x in "${T_ENVSET[@]}";    do printf 'env-set\t%s\n' "$x"; done
         for x in "${T_ENVPASS[@]}";   do printf 'env-pass\t%s\n' "$x"; done
         for x in "${T_EXECALLOW[@]}"; do printf 'exec-allow\t%s\n' "$x"; done; }); then
-    warn "[$NAME] runs = $b: no [$b] in $P_TOOLS_FILE — ignored"; continue
+    die "[$NAME] runs = $b, but [$b] has config errors (above)"
   fi
   while IFS=$'\t' read -r k v; do
     case $k in
@@ -193,13 +204,7 @@ if [[ $NAME != "$P_TEST_PROFILE" ]]; then
   LOCK=$P_RUNTIME_DIR/$NAME$P_LOCK_SUFFIX
   [[ -e $LOCK ]] || act_write "$LOCK" 600 </dev/null   # logged: undo/purge remove it
   exec 9<"$LOCK"
-  if ! flock -n 9; then
-    msg="[$NAME] is already running — only one session at a time. Close it first."
-    if [[ ! -t 2 && -n ${WAYLAND_DISPLAY:-} ]] && command -v "$P_DIALOG" >/dev/null; then
-      "$P_DIALOG" --warning --title "$P_RUNNING_TITLE" --text "$msg" 2>/dev/null || true
-    fi
-    die "$msg"
-  fi
+  flock -n 9 || die "[$NAME] is already running — only one session at a time. Close it first."
 fi
 
 # Electron "node mode": an Electron app's own CLI script (e.g. /usr/bin/cursor,
@@ -216,7 +221,9 @@ if [[ -n ${AI_PROJECT:-} ]]; then PROJECT=$AI_PROJECT
 elif [[ $T_PROJECT == cwd ]];  then PROJECT=$PWD
 else PROJECT=$T_PROJECT
 fi
-PROJECT="$(readlink -f "$PROJECT")"
+p=$PROJECT
+PROJECT=$(readlink -f -- "$p") && [[ -d $PROJECT ]] \
+  || die "[$NAME] project folder $(_show "$p") does not exist (create it, or: $P_ADMIN update $NAME)"
 read -ra refuse <<<"$P_REFUSE_PROJECT"
 for d in "${refuse[@]}"; do
   [[ $PROJECT != "$d" ]] || die "refusing to expose '$PROJECT'; cd into a project directory first"
@@ -502,7 +509,18 @@ launch() {   # launch [prefix...] — exec the sandbox, optionally under aisup
   exec "$@" "${FULL[@]}"
 }
 
-if [[ $NODE_MODE == 0 ]]; then launch; fi
+# In a terminal: wait for the sandbox, then put the terminal settings back.
+# A TUI that crashed (or was killed) inside would otherwise leave it raw: no
+# echo, Enter does nothing, and the next prompt (even sudo's) eats the keys.
+if [[ $NODE_MODE == 0 ]]; then
+  TTY_STATE=""
+  if [[ -t 0 ]]; then TTY_STATE=$(stty -g 2>/dev/null) || TTY_STATE=""; fi
+  [[ -n $TTY_STATE ]] || launch
+  trap 'stty "$TTY_STATE" 2>/dev/null' EXIT
+  trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+  rc=0; ( launch ) || rc=$?
+  exit "$rc"
+fi
 
 # Electron node mode: the sandbox runs in its own session (closing the
 # terminal doesn't kill the window). Relay cli.js's output and return its

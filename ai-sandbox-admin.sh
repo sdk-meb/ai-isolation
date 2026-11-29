@@ -135,6 +135,7 @@ EOF
 # after a wrong password; false = no sudo, change nothing
 sudo_first() {
   while :; do
+    tty_fix
     if "$P_SUDO" -v; then return 0; fi
     ask_yn "sudo failed (wrong password?). Try again?" y || return 1
   done
@@ -147,6 +148,7 @@ priv_for() {
   [[ -w $1 ]] && return 0
   if [[ $2 == quiet ]] || ! command -v "$P_SUDO" >/dev/null; then return 1; fi
   echo "note:       $1 is not writable by you, using $P_SUDO"
+  tty_fix                                               # a raw terminal would eat the password
   "$P_SUDO" -v || return 1                              # password now, or give up cleanly
   PRIV=("$P_SUDO")
 }

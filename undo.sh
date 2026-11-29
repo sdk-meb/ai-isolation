@@ -32,6 +32,7 @@ LOG=$STATE/$P_LOG_FILE
 
 usage() { awk 'NR > 2 && /^# =+$/ { exit } NR > 2' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 
+tty_fix                 # its prompts and sudo's need a working terminal
 DRY=0 FORCE=0 YES=0
 while [[ ${1:-} == -* ]]; do
   case $1 in

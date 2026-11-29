@@ -202,6 +202,15 @@ secrets = secrets-claude.conf     # its own secrets rules, INSTEAD of secrets.co
 ```
 
 - `#` starts a comment anywhere on a line.
+- **Global defaults.** `key = value` lines above the first `[section]` (of `tools.conf` or an included file) apply to every tool that doesn't set that key itself. A tool's own line replaces the global one; for repeatable keys (`rw`, `ro`, …) a tool's lines replace all the global lines of that key. Any key may be global except `exec`, `wrapped`, `exec-newest` and `runs`.
+  ```ini
+  aisup = yes                 # every tool asks before unknown programs …
+  env-pass = HTTPS_PROXY
+
+  [claude]
+  aisup = no                  # … except this one
+  ```
+- **Every line is checked**, at every start and by `add`, `update`, `list`. A wrong one gives `config error: tools.conf:12 [claude]: type = window: must be cli or gui`: an unknown key, a value missing or not matching its rule (`type` cli|gui, `aisup` yes|no, paths full `/…` or `~/…`, `env-set` NAME=VALUE, `env-pass` variable names, `exec-allow` /… or *…, `runs` existing tools, `policy`/`secrets` existing files), a single-value key set twice, no `exec`, a bad `[section]` name. The tool then doesn't start (without a terminal: an error dialog), `list` shows it as `broken`, and the error is appended to `~/.local/state/ai-sandbox/errors.log` (also every refused start).
 - `shell` is a reserved name.
 - A section without `wrapped =` is skipped by `list` with a warning (nothing would start it sandboxed).
 - **Several programs in one tool:** repeat `exec =` + `wrapped =` as pairs, in order (the Nth `exec` is the real program behind the Nth `wrapped`). The first pair is the main program; `exec-newest` only applies to it. The numbers must match, or the section is refused.
