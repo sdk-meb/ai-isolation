@@ -194,21 +194,6 @@ fi
 
 BWRAP="$(command -v "$P_BWRAP")" || die "bubblewrap ($P_BWRAP) is not installed"
 
-# --- one session per tool ------------------------------------------------------
-# Two sandboxes of one tool share its files (and a gui tool its runtime dir +
-# /tmp), but not their PIDs: an Electron app's single-instance lock then can't
-# tell the two apart and both windows die. So a tool runs once at a time.
-# The lock: fd 9 on <runtime-dir>/<tool><lock-suffix>, read-only, held by
-# this launcher and inherited by aisup, bwrap and everything inside, so it is
-# free again only when the last process of the session has ended.
-if [[ $NAME != "$P_TEST_PROFILE" ]]; then
-  act_mkdir "$P_RUNTIME_DIR" 700
-  LOCK=$P_RUNTIME_DIR/$NAME$P_LOCK_SUFFIX
-  [[ -e $LOCK ]] || act_write "$LOCK" 600 </dev/null   # logged: undo removes it
-  exec 9<"$LOCK"
-  flock -n 9 || die "[$NAME] is already running — only one session at a time. Close it first."
-fi
-
 # Electron "node mode": an Electron app's own CLI script (e.g. /usr/bin/cursor,
 # which runs ELECTRON_RUN_AS_NODE=1 /usr/share/cursor/cursor cli.js "$@") calls
 # the wrapped binary as plain Node. Keep that variable, skip the Electron-only
@@ -443,13 +428,20 @@ if [[ $T_TYPE != gui && $RUNS_GUI == 1 && -z ${WAYLAND_DISPLAY:-} ]]; then
 fi
 if [[ $T_TYPE == gui || $RUNS_GUI == 1 ]]; then
   [[ -n ${WAYLAND_DISPLAY:-} ]] || die "[$NAME] is a gui tool and needs a Wayland session"
-  # One shared runtime dir + /tmp per app, so a 2nd launch (e.g. the browser
-  # login callback) finds the running window instead of fighting over locks.
-  SHARED="$P_RUNTIME_DIR/$NAME"
-  act_mkdir "$SHARED/run" 700; act_mkdir "$SHARED/tmp" 700; chmod 700 "$P_RUNTIME_DIR" "$SHARED"
-  # a CLI that only RUNS a gui tool keeps its own fresh /tmp
-  if [[ $T_TYPE == gui ]]; then add --bind "$SHARED/tmp" /tmp; fi
-  add --bind "$SHARED/run" "$RT"
+  # Every run gets its own sandbox: a fresh runtime dir + /tmp, so the same
+  # tool can run many times side by side. fd 9 holds a lock on the folder;
+  # bwrap and everything inside inherit it, so it is free only when the last
+  # process of this run has ended. Then the next launch deletes the folder.
+  act_mkdir "$P_RUNTIME_DIR" 700; chmod 700 "$P_RUNTIME_DIR"
+  while IFS= read -r -d '' d; do                 # leftovers of ended runs
+    flock -n "$d" true 2>/dev/null && rm -rf -- "$d"
+  done < <(find "$P_RUNTIME_DIR" -mindepth 1 -maxdepth 1 -type d -name '.run-*' -mmin +1 -print0 2>/dev/null)
+  BOX=$(mktemp -d "$P_RUNTIME_DIR/.run-$NAME.XXXXXX") || die "[$NAME] cannot create $P_RUNTIME_DIR"
+  exec 9<"$BOX"; flock 9
+  mkdir -m 700 "$BOX/run" "$BOX/tmp"
+  # a CLI that only RUNS a gui tool keeps bwrap's own fresh /tmp
+  if [[ $T_TYPE == gui ]]; then add --bind "$BOX/tmp" /tmp; fi
+  add --bind "$BOX/run" "$RT"
   # Wayland only. No X11 on purpose: any X client can read the keystrokes
   # and screen of every other X window.
   add --bind "$RT/$WAYLAND_DISPLAY" "$RT/$WAYLAND_DISPLAY"

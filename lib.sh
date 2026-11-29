@@ -82,7 +82,7 @@ paths_load() {
              runtime-dir aisup-log desktop-user bwrap dialog \
              sudo cc cc-flags cc-libs seccomp-header inside-marker inside-io inside-path \
              inside-shell host-ro host-links host-ro-try home-ro-try pass-env gui-dev-try \
-             gui-ro refuse-project error-title error-log lock-suffix search-dirs desktop-dirs home-scan aliases check-dns-host; do
+             gui-ro refuse-project error-title error-log search-dirs desktop-dirs home-scan aliases check-dns-host; do
     var=P_${key//-/_}; var=${var^^}
     [[ -n ${!var:-} ]] || { echo "$file: missing key '$key'" >&2; return 1; }
   done
