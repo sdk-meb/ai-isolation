@@ -124,6 +124,7 @@ if [[ $NAME == "$P_TEST_PROFILE" ]]; then
   for kv in $P_TEST_SETTINGS; do
     conf_set "${kv%%=*}" "${kv#*=}" || die "paths.conf test-settings: $kv: $REPLY"
   done
+  if [[ -n ${AI_TEST_NET:-} ]]; then conf_set net "$AI_TEST_NET" || die "AI_TEST_NET: $REPLY"; fi   # check.sh
   T_EXEC=$P_INSIDE_SHELL
 else
   rc=0; conf_load "$TOOLS" "$NAME" || rc=$?
@@ -159,6 +160,8 @@ for b in "${T_RUNS[@]}"; do
         for x in "${T_RO[@]}";        do printf 'ro\t%s\n' "$x"; done
         for x in "${T_ENVSET[@]}";    do printf 'env-set\t%s\n' "$x"; done
         for x in "${T_ENVPASS[@]}";   do printf 'env-pass\t%s\n' "$x"; done
+        for x in "${T_HOSTPORTS[@]}"; do printf 'host-ports\t%s\n' "$x"; done
+        for x in "${T_OPENPORTS[@]}"; do printf 'open-ports\t%s\n' "$x"; done
         for x in "${T_EXECALLOW[@]}"; do printf 'exec-allow\t%s\n' "$x"; done; }); then
     die "[$NAME] runs = $b, but [$b] has config errors (above)"
   fi
@@ -171,6 +174,8 @@ for b in "${T_RUNS[@]}"; do
       env-set)    T_ENVSET+=("$v") ;;
       env-pass)   T_ENVPASS+=("$v") ;;
       exec-allow) T_EXECALLOW+=("$v") ;;
+      host-ports) T_HOSTPORTS+=("$v") ;;
+      open-ports) T_OPENPORTS+=("$v") ;;
     esac
   done <<<"$got"
 done
@@ -260,10 +265,17 @@ pass_env()  { local v; for v in "$@"; do if [[ -n ${!v:-} ]]; then add --setenv 
 # =============================================================================
 # 2. Common rules (every tool)
 # =============================================================================
-# New namespaces for everything except the network. bwrap sets no_new_privs:
-# nothing inside can gain privileges (sudo/setuid stop working) or load a
-# looser seccomp filter.
-add --unshare-all --share-net
+# New namespaces for everything. The network too, unless net = host; with
+# net = private, --share-net shares the private network that net_private
+# (below) puts the launcher's child in, not the host's. bwrap sets
+# no_new_privs: nothing inside can gain privileges (sudo/setuid stop working)
+# or load a looser seccomp filter.
+if [[ -z $T_NET ]]; then
+  T_NET=$P_NET_UNSET
+  warn "[$NAME] has no 'net': using $T_NET — it can reach every service on your localhost. Add 'net = private' above the first [section] of $(_show "$TOOLS")"
+fi
+add --unshare-all
+if [[ $T_NET != none ]]; then add --share-net; fi
 # launcher dies -> sandbox dies. Not in Electron node mode: there the launcher
 # returns when the CLI part ends, and the sandbox lives on while its window does.
 if [[ $NODE_MODE == 0 ]]; then add --die-with-parent; fi
@@ -422,6 +434,95 @@ done
 for kv in "${T_ENVSET[@]}"; do add --setenv "${kv%%=*}" "${kv#*=}"; done
 pass_env "${T_ENVPASS[@]}"
 
+# net = private: internet, but not this machine. pasta starts a tiny "holder"
+# in a new network namespace; bwrap is then started inside that namespace
+# (nsenter), so pasta is not between the terminal and the tool. The namespace
+# has its own localhost and abstract sockets; only host-ports and open-ports
+# cross it, and the host's other addresses (docker bridges, fe80::...) are
+# unreachable. The tool has no capabilities: it can't change any of this.
+# The holder reads fd 8; bwrap inherits it, so holder and pasta end with the
+# sandbox's last process. Any failure = the tool doesn't start.
+net_private() {
+  local p a n f x line="" pid="" err nsid k host=() dns=() have=() ok=1 t=none o=none self up=""
+  for p in "$P_PASTA" "$P_NSENTER" "$P_IP"; do
+    command -v "$p" >/dev/null || die "[$NAME] net = private needs '$p' (apt install passt util-linux iproute2)"
+  done
+  # every address of the host, except its localhost
+  while read -r _ _ _ a _; do
+    a=${a%%/*}
+    case $a in 127.*|::1) ;; *) host+=("$a") ;; esac
+  done < <("$P_IP" -o addr show)
+  (( ${#host[@]} )) || die "[$NAME] net = private: this machine has no network address"
+
+  # DNS: a server on the host itself (127.0.0.53, ...) can't be reached inside
+  usable() { [[ $1 != 127.* && $1 != ::1 && " ${host[*]} " != *" ${1%%%*} "* ]]; }
+  if [[ $P_NET_DNS != auto ]]; then read -ra dns <<<"$P_NET_DNS"; ok=0
+  else
+    while read -r k a _; do
+      [[ $k == nameserver ]] || continue
+      if usable "$a"; then dns+=("$a"); else ok=0; fi
+    done < <(cat "$P_NET_RESOLV" 2>/dev/null)
+    if (( ! ok && ! ${#dns[@]} )) && [[ -r $P_NET_RESOLV_UP ]]; then
+      while read -r k a _; do
+        if [[ $k == nameserver ]] && usable "$a"; then dns+=("$a"); fi
+      done < "$P_NET_RESOLV_UP"
+    fi
+    (( ${#dns[@]} )) || die "[$NAME] net = private: no DNS server it could reach — set net-dns in paths.conf"
+  fi
+  if (( ! ok )); then
+    exec 7< <(printf 'nameserver %s\n' "${dns[@]}"; grep -E '^(search|options) ' "$P_NET_RESOLV" 2>/dev/null || true)
+    add --ro-bind-data 7 "$(readlink -m -- "$P_NET_RESOLV")"
+  fi
+
+  # ports
+  if (( ${#T_HOSTPORTS[@]} )); then t=$(printf '%s\n' "${T_HOSTPORTS[@]}" | sort -nu | paste -sd,); fi
+  for x in "${T_OPENPORTS[@]}"; do
+    [[ " ${have[*]} " != *" $x "* ]] || continue
+    # busy? look, don't connect: that would use up a listener's one connection
+    if grep -qE "^ *[0-9]+: (0100007F|00000000):$(printf %04X "$x") [0-9A-F:]+ 0A " /proc/net/tcp; then
+      warn "[$NAME] open-ports: $x is already in use on localhost — not opened for this run"; continue
+    fi
+    have+=("$x")
+  done
+  if (( ${#have[@]} )); then o=127.0.0.1/$(IFS=,; printf '%s' "${have[*]}"); fi
+
+  err=$(mktemp) || die "[$NAME] cannot create a temp file"
+  # env: pasta won't start if SIGPIPE is ignored (as under a Python parent)
+  # shellcheck disable=SC2016
+  coproc NET { exec setsid env --default-signal=PIPE "$P_PASTA" -q -f --config-net -t "$o" -u none -T "$t" -U none --no-map-gw -- \
+    /bin/bash -c 'ip=$1; shift
+      mine=$("$ip" -o addr show) || exit 1
+      for a; do
+        [[ $mine != *" $a/"* ]] || continue
+        if [[ $a == *:* ]]; then f=-6 m=128; else f=-4 m=32; fi
+        "$ip" $f route replace unreachable "$a/$m" || exit 1
+      done
+      echo "ready $(readlink /proc/self/ns/net)" || exit 1
+      exec cat >/dev/null' holder "$P_IP" "${host[@]}" 2>"$err"; }
+  n=$NET_PID f=${NET[0]} x=${NET[1]}
+  exec 8>"/proc/self/fd/$x"        # reopened, not 8>&: bash marks that copy close-on-exec
+  while IFS= read -r -t 20 -u "$f" line; do [[ $line != ready\ * ]] || break; done || true
+  eval "exec $f<&- $x>&-"
+  nsid=${line#ready }
+  # the holder = pasta's child that lives in that namespace
+  if [[ $line == ready\ net:* ]]; then
+    for k in $(cat /proc/"$n"/task/*/children 2>/dev/null); do
+      if [[ $(readlink "/proc/$k/ns/net") == "$nsid" ]]; then pid=$k; fi
+    done
+  fi
+  self=$(readlink /proc/self/ns/net)
+  if [[ -z $pid || $nsid == "$self" ]]; then
+    up=$(<"$err"); rm -f "$err"
+    die "[$NAME] could not start its private network: ${up:-$P_PASTA gave no answer}"
+  fi
+  rm -f "$err"
+  # in pasta's user namespace you are uid 0: show your own ids inside
+  add --uid "$UID" --gid "$(id -g)"
+  ENTER=("$(command -v "$P_NSENTER")" -U -n --preserve-credentials -t "$pid" --)
+}
+ENTER=()
+if [[ $T_NET == private ]]; then net_private; fi
+
 if [[ $T_TYPE != gui && $RUNS_GUI == 1 && -z ${WAYLAND_DISPLAY:-} ]]; then
   warn "[$NAME] runs a gui tool, but there is no Wayland session: its windows won't open"
   RUNS_GUI=0
@@ -474,7 +575,7 @@ fi
 # =============================================================================
 # 4. Launch (optionally under the seccomp exec supervisor)
 # =============================================================================
-FULL=("$BWRAP" "${ARGS[@]}" "${CMD[@]}")
+FULL=("${ENTER[@]}" "$BWRAP" "${ARGS[@]}" "${CMD[@]}")
 
 USE_AISUP=0
 if [[ ${AISUP:-0} == 1 || $T_AISUP == yes ]]; then
@@ -484,6 +585,7 @@ if [[ ${AISUP:-0} == 1 || $T_AISUP == yes ]]; then
 fi
 # Rules for this run = "the tool may start itself" + your policy.conf.
 policy_for_this_run() {
+  if (( ${#ENTER[@]} )); then printf 'allow %s %s *\n' "${ENTER[*]}" "$BWRAP"; fi
   printf 'allow %s *\n' "$BWRAP"
   printf 'allow %s*\n' "$REAL" "$T_EXEC" "${ALSO[@]}"
   if [[ $NODE_MODE == 1 ]]; then printf 'allow /bin/sh -c *\nallow /usr/bin/sleep *\n'; fi

@@ -56,6 +56,24 @@ t "no sandbox in the sandbox"    "test -d $(q "$P_INSIDE_MARKER") && test \"\$AI
 # --- network is on (the tools need their API) ---
 t "DNS works"                    "getent hosts $(q "$P_CHECK_DNS_HOST")"
 
+# --- net = private: internet, but none of this machine's services ---
+if command -v "$P_PASTA" >/dev/null; then
+  export AI_TEST_NET=private
+  t "private: DNS works"         "getent hosts $(q "$P_CHECK_DNS_HOST")"
+  t "private: HTTPS port works"  "timeout 15 bash -c 'exec 3<>/dev/tcp/$P_CHECK_DNS_HOST/443'"
+  t "private: own network"       "test \"\$(readlink /proc/self/ns/net)\" != $(q "$(readlink /proc/self/ns/net)")"
+  t "private: no capabilities"   "grep -q '^CapEff:[[:space:]]*0*\$' /proc/self/status"
+  # every TCP port this machine listens on (/proc/net/tcp*: state 0A = LISTEN)
+  ports=$(while read -r _ l _ st _; do [[ $st != 0A ]] || echo $((16#${l##*:})); done \
+          < <(cat /proc/net/tcp /proc/net/tcp6 2>/dev/null) | sort -nu | xargs)
+  addrs=$("$P_IP" -o addr show | while read -r _ _ _ a _; do echo "${a%%/*}"; done | xargs)
+  # one start for all of them: it fails if any connection succeeds
+  t "private: host ports unreachable (${ports:-none open})" "for p in $ports; do for a in $addrs; do
+     ! timeout 3 bash -c \"exec 3<>/dev/tcp/\$a/\$p\" || exit 1; done; done"
+else
+  echo "WARN  $P_PASTA not found: net = private not tested (apt install passt)"
+fi
+
 echo
 echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]

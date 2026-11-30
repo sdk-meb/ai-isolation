@@ -439,6 +439,9 @@ cmd_install() {
     warn "$P_SUPERVISOR not built (apt install libseccomp-dev gcc, then install again) — tools with aisup=yes will refuse to start"
   fi
 
+  command -v "$P_PASTA" >/dev/null \
+    || warn "$P_PASTA not found (apt install passt) — tools with net = private will refuse to start"
+
   for rc in "${RCS[@]}"; do add_hook "$rc" "$LIBDIR/$P_HOOK_SCRIPT"; done
 
   echo
@@ -1007,6 +1010,8 @@ update_tool() {
       "other sandboxed tools it may run  (now: $(sec_all runs || echo -))" \
       "its own policy file               (now: $(sec_all policy || echo "$P_POLICY_FILE, the shared one"))" \
       "its own secrets file              (now: $(sec_all secrets || echo "$P_SECRETS_CONF, the shared one"))" \
+      "network                           (now: $(sec_all net || { conf_global "$TOOLS" net; echo "${REPLY:-$P_NET_UNSET, not set}"; }))" \
+      "localhost ports                   (it may use: $(sec_all host-ports || g host-ports || echo -); opened to you: $(sec_all open-ports || g open-ports || echo -))" \
       "save" \
       "quit without saving"
     case $CHOICE_I in
@@ -1086,7 +1091,13 @@ update_tool() {
            echo "  created $(_show "$p"): edit it, it applies from the next start"
          fi
          sec_set "$key" "$x" ;;
-      10) if [[ "${SEC[*]}" == "${before[*]}" && ${#SEC[@]} == "${#before[@]}" ]]; then
+      10) choose "Network: " "private (internet, not your localhost)" "host (your network, with every localhost service)" "none (no network)"
+         case $CHOICE_I in 0) sec_set net private ;; 1) sec_set net host ;; *) sec_set net none ;; esac ;;
+      11) x=$(ask "Ports of YOUR localhost it may use, e.g. 5432 ('-' = none)" "$(sec_all host-ports || echo -)")
+         [[ $x == - ]] && x=""; read -ra items <<<"${x//,/ }"; sec_set host-ports "${items[*]}"
+         x=$(ask "Its ports you can open on localhost, e.g. 3000 ('-' = none)" "$(sec_all open-ports || echo -)")
+         [[ $x == - ]] && x=""; read -ra items <<<"${x//,/ }"; sec_set open-ports "${items[*]}" ;;
+      12) if [[ "${SEC[*]}" == "${before[*]}" && ${#SEC[@]} == "${#before[@]}" ]]; then
            echo "nothing changed"; return 0
          fi
          tmp=$(mktemp)

@@ -79,7 +79,8 @@ paths_load() {
              check-script hook-script completion-script log-file state-backups state-created xdg-config \
              xdg-state xdg-data xdg-cache xdg-runtime system-bin system-lib system-etc \
              system-state system-rc user-bin user-lib user-rc user-conf user-state \
-             runtime-dir aisup-log desktop-user bwrap dialog \
+             runtime-dir aisup-log desktop-user bwrap dialog pasta nsenter ip \
+             net-unset net-dns net-resolv net-resolv-up \
              sudo cc cc-flags cc-libs seccomp-header inside-marker inside-io inside-path \
              inside-shell host-ro host-links host-ro-try home-ro-try pass-env gui-dev-try \
              gui-ro refuse-project error-title error-log search-dirs desktop-dirs home-scan aliases check-dns-host; do
@@ -180,9 +181,9 @@ err_log() {
 
 # Keys a tool may set, and which of them may also be GLOBAL (a default for
 # every tool, written above the first [section]; a tool's own line wins).
-CONF_KEYS=" exec wrapped exec-newest type project aisup args env-set env-pass exec-allow ro rw rw-file runs policy secrets "
-CONF_GLOBAL=" type project aisup args env-set env-pass exec-allow ro rw rw-file policy secrets "
-CONF_ONCE=" exec-newest type project aisup policy secrets "     # at most one line each
+CONF_KEYS=" exec wrapped exec-newest type project aisup net host-ports open-ports args env-set env-pass exec-allow ro rw rw-file runs policy secrets "
+CONF_GLOBAL=" type project aisup net host-ports open-ports args env-set env-pass exec-allow ro rw rw-file policy secrets "
+CONF_ONCE=" exec-newest type project aisup net policy secrets "     # at most one line each
 CONF_NEEDED=" exec type project aisup "   # must end up with a value (tool or global)
 
 # conf_set KEY VALUE  ->  checks VALUE against the rule of KEY and adds it to
@@ -209,6 +210,13 @@ conf_set() {
     rw-file)     T_RWFILE+=("$v") ;;
     type)  [[ $v == cli || $v == gui ]] || { REPLY="must be cli or gui"; return 1; }; T_TYPE=$v ;;
     aisup) [[ $v == yes || $v == no ]]  || { REPLY="must be yes or no"; return 1; };  T_AISUP=$v ;;
+    net)   [[ $v == private || $v == host || $v == none ]] || { REPLY="must be private, host or none"; return 1; }; T_NET=$v ;;
+    host-ports|open-ports)
+                 read -ra words <<<"${v//,/ }"
+                 for w in "${words[@]}"; do
+                   [[ $w =~ ^[1-9][0-9]{0,4}$ ]] && (( w <= 65535 )) || { REPLY="'$w' is not a port (1-65535)"; return 1; }
+                 done
+                 if [[ $k == host-ports ]]; then T_HOSTPORTS+=("${words[@]}"); else T_OPENPORTS+=("${words[@]}"); fi ;;
     args)        read -ra words <<<"$v"; T_ARGS+=("${words[@]}") ;;
     env-set)     [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || { REPLY="use NAME=VALUE"; return 1; }
                  T_ENVSET+=("$v") ;;
@@ -247,8 +255,8 @@ conf_load() {
   # exec/wrapped may repeat (several programs of one tool), paired in order:
   # T_EXECS[i] is the real program behind the wrapper at T_WRAPS[i].
   # T_EXEC/T_WRAPPED = the first pair (the main program).
-  T_EXEC="" T_TYPE="" T_PROJECT="" T_AISUP="" T_WRAPPED="" T_EXECNEWEST="" T_POLICY="" T_SECRETS=""
-  T_EXECS=() T_WRAPS=() T_RUNS=() T_ARGS=() T_RO=() T_RW=() T_RWFILE=() T_ENVSET=() T_ENVPASS=() T_EXECALLOW=()
+  T_EXEC="" T_TYPE="" T_PROJECT="" T_AISUP="" T_NET="" T_WRAPPED="" T_EXECNEWEST="" T_POLICY="" T_SECRETS=""
+  T_HOSTPORTS=() T_OPENPORTS=() T_EXECS=() T_WRAPS=() T_RUNS=() T_ARGS=() T_RO=() T_RW=() T_RWFILE=() T_ENVSET=() T_ENVPASS=() T_EXECALLOW=()
 
   conf_read "$file"
   while IFS= read -r raw; do
@@ -601,6 +609,11 @@ list_tools() {
     for r in "${T_RO[@]}";     do see+=("ro $(_show "$r")"); done
     (( ${#T_RUNS[@]} )) && see+=("runs ${T_RUNS[*]}")
     [[ $T_AISUP != yes ]] || see+=("aisup")
+    see+=("net ${T_NET:-$P_NET_UNSET (not set)}")
+    if [[ $T_NET == private ]]; then
+      (( ${#T_HOSTPORTS[@]} )) && see+=("host-ports ${T_HOSTPORTS[*]}")
+      (( ${#T_OPENPORTS[@]} )) && see+=("open-ports ${T_OPENPORTS[*]}")
+    fi
     [[ -z $T_POLICY ]]  || see+=("policy $(basename "$T_POLICY")")
     [[ -z $T_SECRETS ]] || see+=("secrets $(basename "$T_SECRETS")")
     local line="" x

@@ -81,6 +81,7 @@ Per user, always in your home:
 ```sh
 su -
 apt install bubblewrap                    # required
+apt install passt                         # for net = private
 apt install libseccomp-dev gcc zenity     # optional: aisup + its dialog
 cd /home/<you>/Workspace/sh-scripts/ai-isolation-setup
 bash install.sh
@@ -196,13 +197,16 @@ env-pass = ANTHROPIC_API_KEY      # copied in from your environment
 exec-allow = /usr/share/x/*       # extra aisup allow rule                (repeatable)
 exec-newest = ~/.local/share/claude/versions/*   # run the newest version found there
 aisup = no                        # yes = run under the exec supervisor
+net = private                     # private | host | none  (see Network)
+host-ports = 5432                 # private: ports of your localhost it may use     (repeatable)
+open-ports = 3000                 # private: its ports you can open on localhost    (repeatable)
 runs = copilot                    # other sandboxed tools it starts (see below)
 policy = policy-claude.conf       # its own exec rules, INSTEAD of policy.conf   (optional)
 secrets = secrets-claude.conf     # its own secrets rules, INSTEAD of secrets.conf (optional)
 ```
 
 - `#` starts a comment anywhere on a line.
-- **Global defaults.** `key = value` lines above the first `[section]` of `tools.conf` apply to every tool that doesn't set that key itself. A tool's own line replaces the global one; for repeatable keys (`rw`, `ro`, …) a tool's lines replace all the global lines of that key. Any key may be global except `exec`, `wrapped`, `exec-newest` and `runs`. In a tool, **`key` alone or `key =`** clears that key for the tool (the global value is dropped); lines after it add again. **There are no defaults in the code:** `exec`, `type`, `project` and `aisup` must get a value, from the tool or a global line (a new `tools.conf` starts with `type = cli`, `project = cwd`, `aisup = no`; an older one needs these 3 lines added at the top). `add` suggests the global values and leaves out a line that equals them.
+- **Global defaults.** `key = value` lines above the first `[section]` of `tools.conf` apply to every tool that doesn't set that key itself. A tool's own line replaces the global one; for repeatable keys (`rw`, `ro`, …) a tool's lines replace all the global lines of that key. Any key may be global except `exec`, `wrapped`, `exec-newest` and `runs`. In a tool, **`key` alone or `key =`** clears that key for the tool (the global value is dropped); lines after it add again. **There are no defaults in the code:** `exec`, `type`, `project` and `aisup` must get a value, from the tool or a global line; `net` should (without one: `net-unset` in `paths.conf` = `host`, with a warning at every start) (a new `tools.conf` starts with `type = cli`, `project = cwd`, `aisup = no`, `net = private`; an older one needs these lines added at the top). `add` suggests the global values and leaves out a line that equals them.
   ```ini
   aisup = yes                 # every tool asks before unknown programs …
   env-pass = HTTPS_PROXY
@@ -211,7 +215,7 @@ secrets = secrets-claude.conf     # its own secrets rules, INSTEAD of secrets.co
   aisup = no                  # … except this one
   env-pass                    # and gets no HTTPS_PROXY
   ```
-- **Every line is checked**, at every start and by `add`, `update`, `list`. A wrong one gives `config error: tools.conf:12 [claude]: type = window: must be cli or gui`: an unknown key, a value missing or not matching its rule (`type` cli|gui, `aisup` yes|no, paths full `/…` or `~/…`, `env-set` NAME=VALUE, `env-pass` variable names, `exec-allow` /… or *…, `runs` existing tools, `policy`/`secrets` existing files), a single-value key set twice, no `exec`, a bad `[section]` name. The tool then doesn't start (without a terminal: an error dialog), `list` shows it as `broken`, and the error is appended to `~/.local/state/ai-sandbox/errors.log` (also every refused start).
+- **Every line is checked**, at every start and by `add`, `update`, `list`. A wrong one gives `config error: tools.conf:12 [claude]: type = window: must be cli or gui`: an unknown key, a value missing or not matching its rule (`type` cli|gui, `aisup` yes|no, `net` private|host|none, ports 1-65535, paths full `/…` or `~/…`, `env-set` NAME=VALUE, `env-pass` variable names, `exec-allow` /… or *…, `runs` existing tools, `policy`/`secrets` existing files), a single-value key set twice, no `exec`, a bad `[section]` name. The tool then doesn't start (without a terminal: an error dialog), `list` shows it as `broken`, and the error is appended to `~/.local/state/ai-sandbox/errors.log` (also every refused start).
 - `shell` is a reserved name.
 - A section without `wrapped =` is skipped by `list` with a warning (nothing would start it sandboxed).
 - **Several programs in one tool:** repeat `exec =` + `wrapped =` as pairs, in order (the Nth `exec` is the real program behind the Nth `wrapped`). The first pair is the main program; `exec-newest` only applies to it. The numbers must match, or the section is refused.
@@ -223,7 +227,7 @@ secrets = secrets-claude.conf     # its own secrets rules, INSTEAD of secrets.co
   wrapped = /usr/share/devin-desktop/bin/devin-desktop
   ```
   An extra program's wrapper runs `ai-sandbox run --via <its path> <tool>`, and the launcher only accepts a `--via` path listed in that section. Inside the sandbox every `wrapped` path is its real program again, so the programs can call each other (the CLI script runs the app binary, not a second sandbox). `list`, `remove` and the shell hook handle every pair.
-- **`runs = B C …`**: this tool starts those sandboxed tools (an editor runs `copilot`, a CLI runs a GUI app). They run inside *this* tool's sandbox, so it also gets their `rw`, `rw-file`, `ro`, `env-set`, `env-pass` and `exec-allow`, all through the same secret checks. If one of them is `type = gui`, a `cli` tool also gets the GUI parts (Wayland socket, GPU, `/sys` read-only, runtime dir; its `/tmp` stays fresh). With no Wayland session it warns and starts anyway, without them. An unknown name is ignored with a warning.
+- **`runs = B C …`**: this tool starts those sandboxed tools (an editor runs `copilot`, a CLI runs a GUI app). They run inside *this* tool's sandbox, so it also gets their `rw`, `rw-file`, `ro`, `env-set`, `env-pass`, `exec-allow`, `host-ports` and `open-ports` (but keeps its own `net`), all through the same secret checks. If one of them is `type = gui`, a `cli` tool also gets the GUI parts (Wayland socket, GPU, `/sys` read-only, runtime dir; its `/tmp` stays fresh). With no Wayland session it warns and starts anyway, without them. An unknown name is ignored with a warning.
   ```ini
   [code]
   wrapped = /usr/bin/code
@@ -286,7 +290,7 @@ The default tools:
 | Read-only | `/usr` (plus `/bin`, `/sbin`, `/lib`, `/lib64` symlinks), `/etc`, `~/.gitconfig`, `~/.config/git`, DNS dirs in `/run` |
 | Read-write | the project dir (and the tool's `rw` / `rw-file` entries) |
 | Fresh / private | `/proc`, `/dev`, `/dev/shm`, `/tmp`; **`$HOME` is an empty tmpfs** |
-| Namespaces | everything unshared **except network**; `--die-with-parent` (except a GUI app's CLI, below), `--cap-drop ALL`, `no_new_privs` (sudo/setuid don't work) |
+| Namespaces | everything unshared (the network too, unless `net = host`); `--die-with-parent` (except a GUI app's CLI, below), `--cap-drop ALL`, `no_new_privs` (sudo/setuid don't work) |
 | Environment | cleared, then only `HOME USER LOGNAME PATH SHELL TERM COLORTERM LANG LANGUAGE LC_ALL EDITOR VISUAL` (+ `env-set` / `env-pass`) |
 | Session | `--new-session` (blocks TIOCSTI) unless `AI_NEW_SESSION=0` |
 
@@ -294,15 +298,36 @@ The launcher refuses to use `/`, `/home`, `/usr`, `/etc`, `/tmp` or `$HOME` as t
 
 **`gui` tools also get:**
 - The Wayland socket and `/dev/dri` (GPU), plus read-only `/sys`.
-- A shared runtime dir and `/tmp` under `$XDG_RUNTIME_DIR/ai-sandbox/<tool>/`. A second launch, such as the browser login callback, reaches the running window that way.
+- Their own runtime dir and `/tmp` for each run, under `$XDG_RUNTIME_DIR/ai-sandbox/.run-<tool>.*/`, deleted by a later launch once that run has ended.
 - **No X11** and **no D-Bus or keyring**.
 - **The app's own CLI works** (`cursor .`, `cursor file.py`, `cursor --version`, `cursor --install-extension …`). `/usr/bin/cursor` is a script that runs the wrapped binary with `ELECTRON_RUN_AS_NODE=1` and `cli.js`. The launcher keeps that variable (and skips `args`, which are Electron flags). Then:
   - The window that `cli.js` opens keeps running after `cli.js` exits, in the same sandbox. That sandbox ends when its last process ends.
   - The terminal gets `cli.js`'s output and exit code right away. `$(cursor --version)` and `cursor . | cat` return too.
-  - A second `cursor file` goes to the running window.
+  - A second `cursor file` starts its own sandbox; it does not reach the running window.
   - Windows opened this way don't get `args`. Electron picks Wayland by itself, and with no keyring inside it stores secrets the basic way.
 
 **Never visible:** `~/.ssh`, `~/.gnupg`, `~/.aws`, browser profiles, shell history, other tools' tokens, `SSH_AUTH_SOCK`, and **the sandbox config**. So `git push` and `ssh` must be done outside the sandbox.
+
+---
+
+## Network
+
+| `net =` | Internet | Your localhost | Needs |
+|---|---|---|---|
+| `private` | yes | only `host-ports` | `passt` |
+| `host` | yes | **everything** | — |
+| `none` | no | no | — |
+
+**Why not `host`:** many local services ask for no password: adb, dev databases, Redis. With `net = host` a tool can use them all. Through an adb server it can control a connected phone, with no `adb` program and no keys inside.
+
+With `net = private`:
+- Each run has its own localhost and abstract sockets. The host's other addresses (Docker bridges, `fe80::…`) are unreachable too. Addresses that appear after the start (a new Docker network) are not.
+- `host-ports` lets a tool use a TCP port of your localhost. `open-ports` lets you open a TCP port of the tool on `127.0.0.1`. If that port is already in use, it is skipped with a warning.
+- A localhost DNS resolver (`127.0.0.53`) is replaced inside by the real servers behind it.
+- **Still reachable: the internet and your LAN** (router, NAS, a phone with Wi-Fi adb).
+- If anything fails, the tool doesn't start.
+
+`pasta` starts a small holder process in a new network namespace, and `bwrap` is started inside that namespace. The tool has no capabilities, so it can't change it. Holder and pasta end with the sandbox.
 
 ---
 
@@ -346,7 +371,7 @@ ai-sandbox ─► aisup (outside the sandbox, supervisor)
   - `python3 -c …` is one exec, so only the interpreter is checked.
   - Another thread can rewrite the path after aisup reads it (the TOCTOU race).
   - The hard wall is the bwrap mounts.
-- **The network is not filtered.** This is the biggest open hole: a tool sees only its project, but can send that project anywhere. See [Not implemented yet](#not-implemented-yet).
+- **Where a tool connects on the internet is not filtered**, even with `net = private`. This is the biggest open hole: a tool sees only its project, but can send that project anywhere. See [Not implemented yet](#not-implemented-yet).
 - **Not covered:**
   - Sandboxing Flatpak and Snap apps themselves.
   - Launchers whose `Exec=` starts with `env …`.
@@ -365,6 +390,9 @@ ai-sandbox ─► aisup (outside the sandbox, supervisor)
 | `refusing to expose '…'` | `cd` into a project folder first, or set `AI_PROJECT=`. |
 | `run this as your normal user` | `add`, `remove` and `list` manage *your* config. Leave the root shell first. |
 | `root already installed it system-wide` | No user install is needed. Just run `ai-sandbox-admin list`. |
+| `net = private needs 'pasta'` | `apt install passt`. |
+| `no DNS server it could reach` | Your resolver runs on localhost and its upstream wasn't found. Set `net-dns` in `paths.conf` to an IP. |
+| A login page can't return to the tool, or a dev server doesn't open | Add its port to `open-ports`, or paste the login code into the tool. |
 | `aisup is not installed` | `apt install libseccomp-dev gcc`, then run `bash install.sh` again. |
 | Cursor: *SUID sandbox helper … not configured* | Not needed on Debian 12: Chromium's sandbox works inside bwrap (tested). If your kernel blocks it anyway, add `--no-sandbox` to `args` in `[cursor]` and run `ai-sandbox-admin list`; bwrap is still the wall. |
 | `cursor .` opens `cli.js` as a file | Your installed `ai-sandbox` is older than the Electron CLI fix. Re-run the install. |
@@ -456,4 +484,4 @@ If something still shows up:
 
 ## Not implemented yet
 
-- **Network allowlist:** a private network namespace (`pasta`) plus a proxy that only allows each tool's API domains. Until then, treat every sandboxed tool as able to upload its project.
+- **Network allowlist:** a proxy that only allows each tool's API domains, on top of `net = private`. It should also block your LAN. Until then, treat every sandboxed tool as able to upload its project.
