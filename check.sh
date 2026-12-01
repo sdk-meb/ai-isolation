@@ -56,6 +56,20 @@ t "no sandbox in the sandbox"    "test -d $(q "$P_INSIDE_MARKER") && test \"\$AI
 # --- network is on (the tools need their API) ---
 t "DNS works"                    "getent hosts $(q "$P_CHECK_DNS_HOST")"
 
+# --- sound: never the real sound server; mic / speaker only through the guard ---
+t "no sound server"              "test ! -e $(q "$P_AUDIO_SOCKET") && test ! -e $(q "$P_XDG_RUNTIME/pipewire-0") && test ! -e /dev/snd"
+t "mic = no, speaker = no"       "test ! -e $(q "$P_INSIDE_AUDIO") && test -z \"\${PULSE_SERVER:-}\""
+if [[ -S $P_AUDIO_SOCKET ]] && command -v pactl >/dev/null && command -v parecord >/dev/null && [[ -x $HERE/$P_AUDIO_GUARD ]]; then
+  export AI_TEST_SPEAKER=yes AI_TEST_MIC=no
+  t "guard: sound server answers" 'timeout 5 pactl info'
+  t "guard: no module loading"   '! timeout 5 pactl load-module module-null-sink'
+  t "guard: other programs' sound invisible" '! timeout 5 pactl list short sink-inputs'
+  t "guard: mic = no refuses recording" 'test "$(timeout 3 parecord --raw --latency-msec=50 2>/dev/null | wc -c)" = 0'
+  unset AI_TEST_SPEAKER AI_TEST_MIC
+else
+  echo "WARN  mic / speaker guard not tested (needs a sound server, pulseaudio-utils, $P_AUDIO_GUARD)"
+fi
+
 # --- net = private: internet, but none of this machine's services ---
 if command -v "$P_PASTA" >/dev/null; then
   export AI_TEST_NET=private

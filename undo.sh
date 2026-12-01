@@ -302,7 +302,7 @@ do_undo() {             # do_undo RUN...
 
 # _purge — internal: `ai-sandbox-admin uninstall --purge` runs it from the
 # copy next to the log, after the uninstall. Undoes every run, then deletes
-# the state folder (log, backups, error log, this tool), the aisup log and
+# the state folder (log, backups, error log, this tool), the aisup and audio logs and
 # every EMPTY folder the sandbox created. If a change had to be skipped
 # (yours: changed since), nothing is deleted, so nothing is lost.
 cmd_purge() {
@@ -328,7 +328,10 @@ cmd_purge() {
   if [[ -f $STATE/$P_STATE_CREATED ]]; then
     while IFS= read -r d; do dirs+=("-"$'\t'"$d"); done < "$STATE/$P_STATE_CREATED"
   fi
-  if (( EUID != 0 )) && [[ -f $P_AISUP_LOG ]]; then rm -f "$P_AISUP_LOG"; echo "  deleted:  $P_AISUP_LOG"; fi
+  local f
+  for f in "$P_AISUP_LOG" "$P_AUDIO_LOG"; do
+    if (( EUID != 0 )) && [[ -f $f ]]; then rm -f "$f"; echo "  deleted:  $f"; fi
+  done
   rm -rf "$STATE"; echo "  deleted:  $STATE (log, backups, undo)"
   # deepest first
   while IFS=$'\t' read -r priv d; do

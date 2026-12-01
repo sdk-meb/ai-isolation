@@ -81,6 +81,8 @@ paths_load() {
              system-state system-rc user-bin user-lib user-rc user-conf user-state \
              runtime-dir aisup-log desktop-user bwrap dialog pasta nsenter ip \
              net-unset net-dns net-resolv net-resolv-up \
+             audio-guard src-audio-guard audio-title audio-log notify audio-unset audio-socket \
+             audio-ask-time audio-deny-time inside-audio inside-alsa \
              sudo cc cc-flags cc-libs seccomp-header inside-marker inside-io inside-path \
              inside-shell host-ro host-links host-ro-try home-ro-try pass-env gui-dev-try \
              gui-ro refuse-project error-title error-log search-dirs desktop-dirs home-scan aliases check-dns-host; do
@@ -181,9 +183,9 @@ err_log() {
 
 # Keys a tool may set, and which of them may also be GLOBAL (a default for
 # every tool, written above the first [section]; a tool's own line wins).
-CONF_KEYS=" exec wrapped exec-newest type project aisup net host-ports open-ports args env-set env-pass exec-allow ro rw rw-file runs policy secrets "
-CONF_GLOBAL=" type project aisup net host-ports open-ports args env-set env-pass exec-allow ro rw rw-file policy secrets "
-CONF_ONCE=" exec-newest type project aisup net policy secrets "     # at most one line each
+CONF_KEYS=" exec wrapped exec-newest type project aisup mic speaker net host-ports open-ports args env-set env-pass exec-allow ro rw rw-file runs policy secrets "
+CONF_GLOBAL=" type project aisup mic speaker net host-ports open-ports args env-set env-pass exec-allow ro rw rw-file policy secrets "
+CONF_ONCE=" exec-newest type project aisup mic speaker net policy secrets "     # at most one line each
 CONF_NEEDED=" exec type project aisup "   # must end up with a value (tool or global)
 
 # conf_set KEY VALUE  ->  checks VALUE against the rule of KEY and adds it to
@@ -211,6 +213,9 @@ conf_set() {
     type)  [[ $v == cli || $v == gui ]] || { REPLY="must be cli or gui"; return 1; }; T_TYPE=$v ;;
     aisup) [[ $v == yes || $v == no ]]  || { REPLY="must be yes or no"; return 1; };  T_AISUP=$v ;;
     net)   [[ $v == private || $v == host || $v == none ]] || { REPLY="must be private, host or none"; return 1; }; T_NET=$v ;;
+    mic|speaker)
+           [[ $v == no || $v == ask || $v == yes ]] || { REPLY="must be no, ask or yes"; return 1; }
+           if [[ $k == mic ]]; then T_MIC=$v; else T_SPEAKER=$v; fi ;;
     host-ports|open-ports)
                  read -ra words <<<"${v//,/ }"
                  for w in "${words[@]}"; do
@@ -255,7 +260,7 @@ conf_load() {
   # exec/wrapped may repeat (several programs of one tool), paired in order:
   # T_EXECS[i] is the real program behind the wrapper at T_WRAPS[i].
   # T_EXEC/T_WRAPPED = the first pair (the main program).
-  T_EXEC="" T_TYPE="" T_PROJECT="" T_AISUP="" T_NET="" T_WRAPPED="" T_EXECNEWEST="" T_POLICY="" T_SECRETS=""
+  T_EXEC="" T_TYPE="" T_PROJECT="" T_AISUP="" T_MIC="" T_SPEAKER="" T_NET="" T_WRAPPED="" T_EXECNEWEST="" T_POLICY="" T_SECRETS=""
   T_HOSTPORTS=() T_OPENPORTS=() T_EXECS=() T_WRAPS=() T_RUNS=() T_ARGS=() T_RO=() T_RW=() T_RWFILE=() T_ENVSET=() T_ENVPASS=() T_EXECALLOW=()
 
   conf_read "$file"
@@ -609,6 +614,7 @@ list_tools() {
     for r in "${T_RO[@]}";     do see+=("ro $(_show "$r")"); done
     (( ${#T_RUNS[@]} )) && see+=("runs ${T_RUNS[*]}")
     [[ $T_AISUP != yes ]] || see+=("aisup")
+    see+=("mic ${T_MIC:-$P_AUDIO_UNSET (not set)}" "speaker ${T_SPEAKER:-$P_AUDIO_UNSET (not set)}")
     see+=("net ${T_NET:-$P_NET_UNSET (not set)}")
     if [[ $T_NET == private ]]; then
       (( ${#T_HOSTPORTS[@]} )) && see+=("host-ports ${T_HOSTPORTS[*]}")

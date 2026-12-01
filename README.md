@@ -15,6 +15,7 @@ A sandbox for AI coding tools on Debian/Wayland. It covers CLIs and desktop apps
 |---|---|---|---|
 | Walls | `bwrap` (bubblewrap) | Which files, processes and devices exist for the tool | Once, at start |
 | Guard (optional) | `aisup` (seccomp `USER_NOTIF`) | Which programs the tool may **exec**: allow, deny, or ask you | On every `execve`/`execveat` |
+| Sound | `aiaudio` | Microphone and speaker: allow, deny, or ask you | When a recording or playback starts |
 
 ---
 
@@ -55,9 +56,10 @@ This folder is the source. `install` copies the programs from it.
 | `lib.sh`, `check.sh`, `shell-hook.sh`, `completion.zsh` | `/usr/local/lib/ai-sandbox/` | `~/.local/lib/ai-sandbox/` | Config parser, wall tests, re-wrap-after-update hook, zsh TAB completion (the hook loads it in zsh: commands, your tools, `--all`/`secrets`, undo's options and open run ids). |
 | `paths.conf` | `/usr/local/lib/ai-sandbox/` | `~/.local/lib/ai-sandbox/` | **Every name, folder, file name and program the scripts use** (install folders, state and config locations, the `.ai-real-` prefix, `bwrap`/`zenity`/`cc`, the read-only system mounts, search folders...). The code holds none of them. Fail closed: a missing key or a bad line stops every program. Change names *before* installing. The installer writes the lib folder into the installed scripts (`LIB_DIR=`) and the admin path into the shell hook (`ADMIN=`). |
 | `aisup.c` | `/usr/local/lib/ai-sandbox/aisup` | `~/.local/lib/ai-sandbox/aisup` | seccomp exec supervisor. Compiled if `libseccomp-dev` + `cc` are present. |
+| `aiaudio.c` | `/usr/local/lib/ai-sandbox/aiaudio` | `~/.local/lib/ai-sandbox/aiaudio` | Microphone / speaker guard. Compiled if `cc` is present. |
 | `tools.conf`, `policy.conf` | `/usr/local/lib/ai-sandbox/` | `~/.local/lib/ai-sandbox/` | **Defaults**, copied into each user's config on first use. |
 | `install.sh` / `uninstall.sh` | — | — | `install.sh` installs (see above; it runs the source copy of `ai-sandbox-admin`). `uninstall.sh` is a shortcut for `ai-sandbox-admin uninstall`. |
-| `Makefile` | — | — | Builds `./aisup` locally, for development only. |
+| `Makefile` | — | — | Builds `./aisup` and `./aiaudio` locally, for development only. |
 
 Per user, always in your home:
 
@@ -82,14 +84,15 @@ Per user, always in your home:
 su -
 apt install bubblewrap                    # required
 apt install passt                         # for net = private
-apt install libseccomp-dev gcc zenity     # optional: aisup + its dialog
+apt install libseccomp-dev gcc zenity     # optional: aisup, sound, the ask dialogs
+apt install libnotify-bin                 # optional: "is using your microphone" notices
 cd /home/<you>/Workspace/sh-scripts/ai-isolation-setup
 bash install.sh
 exit
 ```
 Root install:
 - copies the programs and default configs into `/usr/local`
-- builds `aisup`
+- builds `aisup` and `aiaudio`
 - adds the re-wrap hook to `/etc/zsh/zshrc` and `/etc/bash.bashrc`
 
 It **doesn't touch any home**. Each user then runs this once, as themselves:
@@ -141,7 +144,7 @@ That is its only job. Everything else is in `ai-sandbox-admin`.
 | `uninstall` | root → system install; user → user install | Remove the programs. A user uninstall also runs `remove --all` and asks before deleting `~/.config/ai-sandbox`. Before a root uninstall, users should run `remove --all`. |
 | `add [name]` | you | Interactive add (see below). |
 | `remove <name>` | you | Put the real program back (and remove a dpkg diversion), then delete the tool's section. Logged, so `ai-sandbox-undo last` brings it back. Its data is kept. |
-| `update [name]` | you | Change a tool you already added from a menu, without editing `tools.conf`: project, type, add/remove `rw` / `ro` / `rw-file` paths (secrets are refused), args, `env-pass`, aisup, `runs`, its own `policy` / `secrets` file. Shows the diff, checks it like `add` does, and asks before saving. Logged: `ai-sandbox-undo last` reverses it. The programs (`exec`/`wrapped`) are changed with `remove` + `add`. |
+| `update [name]` | you | Change a tool you already added from a menu, without editing `tools.conf`: project, type, add/remove `rw` / `ro` / `rw-file` paths (secrets are refused), args, `env-pass`, aisup, `runs`, network, microphone, speaker, its own `policy` / `secrets` file. Shows the diff, checks it like `add` does, and asks before saving. Logged: `ai-sandbox-undo last` reverses it. The programs (`exec`/`wrapped`) are changed with `remove` + `add`. |
 | `update secrets` | root or you | Same, for the secrets rules: add a `deny`, un-hide a built-in entry with `allow`, or remove a rule. As root it edits `/etc/ai-sandbox/secrets.conf`; as you, `~/.config/ai-sandbox/secrets.conf` (root install: `deny` only). A rule it can't parse is refused before saving. |
 | `remove --all` | you | Put every real program back. The config is kept. |
 | `list` | you | Shows every tool, what it may see (project, `rw`, `ro`, `runs`, aisup) and its status: `boxed` (sandboxed), `not-synced` (in `tools.conf`, not wrapped yet: runs unsandboxed), `replaced` (an update wrote over the wrapper), `orphan` (real program gone), `missing` (not installed), `removed` (taken out with `remove`; shows the `ai-sandbox-undo` id to bring it back). Then offers to wrap the `not-synced`/`replaced` ones (sudo for root-owned folders). Changes nothing unless you say yes. Run it after editing `tools.conf` by hand. |
@@ -197,6 +200,8 @@ env-pass = ANTHROPIC_API_KEY      # copied in from your environment
 exec-allow = /usr/share/x/*       # extra aisup allow rule                (repeatable)
 exec-newest = ~/.local/share/claude/versions/*   # run the newest version found there
 aisup = no                        # yes = run under the exec supervisor
+mic = ask                         # no | ask | yes  (see Microphone and speaker)
+speaker = ask                     # no | ask | yes
 net = private                     # private | host | none  (see Network)
 host-ports = 5432                 # private: ports of your localhost it may use     (repeatable)
 open-ports = 3000                 # private: its ports you can open on localhost    (repeatable)
@@ -331,6 +336,35 @@ With `net = private`:
 
 ---
 
+## Microphone and speaker
+
+```ini
+[claude]
+mic = ask        # no | ask | yes
+speaker = yes    # no | ask | yes
+```
+
+Not set anywhere = `no` (`audio-unset` in `paths.conf`). Both can be global lines. Or use `ai-sandbox-admin update <tool>` → microphone / speaker. It applies from the next start.
+
+- **`ask`** opens a dialog when the tool *starts* to record or play:
+  - **Allow**: until this run of the tool closes.
+  - **Only now**: this recording or playback only.
+  - **Deny** (the default button; also no answer in 60 s): refused, and it can't ask again for 30 s.
+- **`yes`**: no dialog. Every recording that starts without one shows a desktop notification, "claude is using your microphone".
+- **Log:** `~/.local/state/aiaudio.log`. UPPERCASE entries came from you.
+
+**How it works.** The tool never sees your sound server. Giving it the PipeWire/PulseAudio socket would allow both microphone and speaker, recording what your other programs play, loading modules, and changing other programs' sound. Instead, `aiaudio` runs outside, gives the tool its own socket (`PULSE_SERVER`), reads every request, and forwards only what is allowed:
+- **Only the default microphone and default speaker.** Choose them in your desktop settings; a device chosen inside the tool is ignored.
+- **Never a monitor** (what other programs play), whichever way it is asked for.
+- **Only its own streams** can be changed or listed. No modules, no system volume, no default device.
+- No shared memory, no file descriptors. A request it can't parse closes the connection.
+
+Programs that use PulseAudio or ALSA work (Electron, Firefox, `ffmpeg`, `arecord`, `paplay`). Programs that speak only native PipeWire (`pw-cat`) or JACK don't. A tool in another tool's `runs =` uses that tool's `mic` / `speaker`.
+
+Once you allowed a recording, it isn't checked again until it stops. To take an "Allow" back, close the tool.
+
+---
+
 ## Exec supervisor (aisup)
 
 It's turned on per tool with `aisup = yes`, or for one run with `AISUP=1`. If it's required but not built, the tool **refuses to start**.
@@ -393,6 +427,8 @@ ai-sandbox ─► aisup (outside the sandbox, supervisor)
 | `net = private needs 'pasta'` | `apt install passt`. |
 | `no DNS server it could reach` | Your resolver runs on localhost and its upstream wasn't found. Set `net-dns` in `paths.conf` to an IP. |
 | A login page can't return to the tool, or a dev server doesn't open | Add its port to `open-ports`, or paste the login code into the tool. |
+| `aiaudio is not installed: no microphone, no sound` | `apt install gcc`, then run `bash install.sh` again. |
+| No sound, and no dialog | `mic` / `speaker` is `no` or not set, or you denied it less than 30 s ago. See `~/.local/state/aiaudio.log`. |
 | `aisup is not installed` | `apt install libseccomp-dev gcc`, then run `bash install.sh` again. |
 | Cursor: *SUID sandbox helper … not configured* | Not needed on Debian 12: Chromium's sandbox works inside bwrap (tested). If your kernel blocks it anyway, add `--no-sandbox` to `args` in `[cursor]` and run `ai-sandbox-admin list`; bwrap is still the wall. |
 | `cursor .` opens `cli.js` as a file | Your installed `ai-sandbox` is older than the Electron CLI fix. Re-run the install. |
@@ -462,7 +498,7 @@ What stays after `--purge`, on purpose:
 
 ```sh
 ls -d ~/.config/ai-sandbox ~/.local/lib/ai-sandbox ~/.local/state/ai-sandbox \
-      ~/.local/state/aisup.log ~/.local/bin/ai-sandbox* "$XDG_RUNTIME_DIR/ai-sandbox" \
+      ~/.local/state/aisup.log ~/.local/state/aiaudio.log ~/.local/bin/ai-sandbox* "$XDG_RUNTIME_DIR/ai-sandbox" \
       /usr/local/lib/ai-sandbox /usr/local/bin/ai-sandbox* /var/lib/ai-sandbox /etc/ai-sandbox 2>/dev/null
 grep -n 'ai-sandbox' ~/.bashrc ~/.zshrc /etc/bash.bashrc /etc/zsh/zshrc 2>/dev/null   # hook lines
 find ~/.local/bin ~/.local/share /usr/local /usr/share /opt -maxdepth 3 -name '.ai-real-*' 2>/dev/null   # moved programs

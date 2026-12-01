@@ -1,12 +1,17 @@
-# Build the seccomp exec supervisor.
-# Needs the headers:  sudo apt install libseccomp-dev
+# Build the seccomp exec supervisor and the microphone / speaker guard.
+# aisup needs the headers:  sudo apt install libseccomp-dev
 CC     ?= cc
 CFLAGS ?= -O2 -Wall -Wextra
+
+all: aisup aiaudio
 
 aisup: aisup.c
 	$(CC) $(CFLAGS) -o $@ $< -lseccomp
 
-clean:
-	rm -f aisup
+aiaudio: aiaudio.c
+	$(CC) $(CFLAGS) -o $@ $<
 
-.PHONY: clean
+clean:
+	rm -f aisup aiaudio
+
+.PHONY: all clean

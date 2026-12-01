@@ -439,6 +439,23 @@ cmd_install() {
     warn "$P_SUPERVISOR not built (apt install libseccomp-dev gcc, then install again) — tools with aisup=yes will refuse to start"
   fi
 
+  # microphone / speaker guard (optional)
+  if command -v "$P_CC" >/dev/null; then
+    local g=$LIBDIR/.$P_AUDIO_GUARD-build$P_TMP_SUFFIX
+    local -a gflags
+    read -ra gflags <<<"$P_CC_FLAGS"
+    [[ -e $g ]] || _act_log tmp "$g"
+    if "$P_CC" "${gflags[@]}" -o "$g" "$SRC/$P_SRC_AUDIO_GUARD" \
+       && act_install "$g" "$LIBDIR/$P_AUDIO_GUARD" 755; then
+      echo "built:      $LIBDIR/$P_AUDIO_GUARD"
+    else
+      warn "$P_AUDIO_GUARD build failed — no tool gets a microphone or speaker"
+    fi
+    rm -f "$g"
+  else
+    warn "$P_AUDIO_GUARD not built (apt install gcc, then install again) — no tool gets a microphone or speaker"
+  fi
+
   command -v "$P_PASTA" >/dev/null \
     || warn "$P_PASTA not found (apt install passt) — tools with net = private will refuse to start"
 
@@ -1012,6 +1029,8 @@ update_tool() {
       "its own secrets file              (now: $(sec_all secrets || echo "$P_SECRETS_CONF, the shared one"))" \
       "network                           (now: $(sec_all net || { conf_global "$TOOLS" net; echo "${REPLY:-$P_NET_UNSET, not set}"; }))" \
       "localhost ports                   (it may use: $(sec_all host-ports || g host-ports || echo -); opened to you: $(sec_all open-ports || g open-ports || echo -))" \
+      "microphone                        (now: $(sec_all mic || { conf_global "$TOOLS" mic; echo "${REPLY:-$P_AUDIO_UNSET, not set}"; }))" \
+      "speaker                           (now: $(sec_all speaker || { conf_global "$TOOLS" speaker; echo "${REPLY:-$P_AUDIO_UNSET, not set}"; }))" \
       "save" \
       "quit without saving"
     case $CHOICE_I in
@@ -1097,7 +1116,10 @@ update_tool() {
          [[ $x == - ]] && x=""; read -ra items <<<"${x//,/ }"; sec_set host-ports "${items[*]}"
          x=$(ask "Its ports you can open on localhost, e.g. 3000 ('-' = none)" "$(sec_all open-ports || echo -)")
          [[ $x == - ]] && x=""; read -ra items <<<"${x//,/ }"; sec_set open-ports "${items[*]}" ;;
-      12) if [[ "${SEC[*]}" == "${before[*]}" && ${#SEC[@]} == "${#before[@]}" ]]; then
+      12|13) if (( CHOICE_I == 12 )); then key=mic; else key=speaker; fi
+         choose "$key: " "no" "ask (a dialog when it starts to use it)" "yes (always allowed)"
+         case $CHOICE_I in 0) sec_set "$key" no ;; 1) sec_set "$key" ask ;; *) sec_set "$key" yes ;; esac ;;
+      14) if [[ "${SEC[*]}" == "${before[*]}" && ${#SEC[@]} == "${#before[@]}" ]]; then
            echo "nothing changed"; return 0
          fi
          tmp=$(mktemp)

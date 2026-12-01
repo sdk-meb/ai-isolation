@@ -125,6 +125,8 @@ if [[ $NAME == "$P_TEST_PROFILE" ]]; then
     conf_set "${kv%%=*}" "${kv#*=}" || die "paths.conf test-settings: $kv: $REPLY"
   done
   if [[ -n ${AI_TEST_NET:-} ]]; then conf_set net "$AI_TEST_NET" || die "AI_TEST_NET: $REPLY"; fi   # check.sh
+  if [[ -n ${AI_TEST_MIC:-} ]]; then conf_set mic "$AI_TEST_MIC" || die "AI_TEST_MIC: $REPLY"; fi
+  if [[ -n ${AI_TEST_SPEAKER:-} ]]; then conf_set speaker "$AI_TEST_SPEAKER" || die "AI_TEST_SPEAKER: $REPLY"; fi
   T_EXEC=$P_INSIDE_SHELL
 else
   rc=0; conf_load "$TOOLS" "$NAME" || rc=$?
@@ -434,6 +436,59 @@ done
 for kv in "${T_ENVSET[@]}"; do add --setenv "${kv%%=*}" "${kv#*=}"; done
 pass_env "${T_ENVPASS[@]}"
 
+# Every run's own folder, locked (flock) while that run lives. Delete the
+# unlocked leftovers of ended runs.
+run_dirs() {
+  local d
+  act_mkdir "$P_RUNTIME_DIR" 700; chmod 700 "$P_RUNTIME_DIR"
+  while IFS= read -r -d '' d; do
+    flock -n "$d" true 2>/dev/null && rm -rf -- "$d"
+  done < <(find "$P_RUNTIME_DIR" -mindepth 1 -maxdepth 1 -type d -name '.run-*' -mmin +1 -print0 2>/dev/null)
+  return 0
+}
+
+# mic / speaker: the tool never sees your sound server. It gets a socket of
+# the guard (aiaudio), which runs outside, asks you, and forwards only what
+# is allowed. The guard reads fd 6; bwrap inherits the other end, so the guard
+# ends with the sandbox's last process. It holds the lock of its folder.
+# Any failure = no sound, never an open door.
+audio_guard() {
+  local d r line="" g=$LIB/$P_AUDIO_GUARD
+  if [[ ! -x $g ]]; then
+    warn "[$NAME] $P_AUDIO_GUARD is not installed (apt install gcc, then bash install.sh again): no microphone, no sound"
+    return 0
+  fi
+  run_dirs
+  d=$(mktemp -d "$P_RUNTIME_DIR/.run-$NAME-audio.XXXXXX") || die "[$NAME] cannot create $P_RUNTIME_DIR"
+  mkdir -m 700 "$d/io"; mkfifo -m 600 "$d/ready"
+  printf 'pcm.!default { type pulse }\nctl.!default { type pulse }\n' > "$d/asound"
+  act_mkdir "$(dirname "$P_AUDIO_LOG")"
+  exec 5<"$d"; flock 5
+  exec {r}<>"$d/ready"
+  exec 6> >(exec {r}<&-
+    export AIAUDIO_NAME="$NAME" AIAUDIO_MIC="$T_MIC" AIAUDIO_SPEAKER="$T_SPEAKER" \
+           AIAUDIO_DIALOG="$P_DIALOG" AIAUDIO_NOTIFY="$P_NOTIFY" AIAUDIO_TITLE="$P_AUDIO_TITLE" \
+           AIAUDIO_LOG="$P_AUDIO_LOG" AIAUDIO_TIMEOUT="$P_AUDIO_ASK_TIME" AIAUDIO_WAIT="$P_AUDIO_DENY_TIME"
+    exec setsid "$g" "$d/io/pulse" "$P_AUDIO_SOCKET" "$d/ready" >/dev/null 2>"$d/err")
+  IFS= read -r -t 5 -u "$r" line || true
+  exec {r}<&- 5<&-
+  if [[ $line != ready ]]; then
+    line=$(<"$d/err"); exec 6>&-
+    warn "[$NAME] no microphone, no sound: ${line:-$P_AUDIO_GUARD gave no answer}"
+    return 0
+  fi
+  add --ro-bind "$d/io" "$P_INSIDE_AUDIO" --setenv PULSE_SERVER "unix:$P_INSIDE_AUDIO/pulse"
+  # ALSA programs: send their default device there too
+  if ! overlaps_any "$P_INSIDE_ALSA"; then add --ro-bind "$d/asound" "$P_INSIDE_ALSA"; fi
+}
+overlaps_any() {   # PATH is already one of this tool's files
+  local p
+  for p in "${T_RO[@]}" "${T_RW[@]}" "${T_RWFILE[@]}"; do if overlaps "$1" "$p"; then return 0; fi; done
+  return 1
+}
+T_MIC=${T_MIC:-$P_AUDIO_UNSET} T_SPEAKER=${T_SPEAKER:-$P_AUDIO_UNSET}
+if [[ $T_MIC != no || $T_SPEAKER != no ]]; then audio_guard; fi
+
 # net = private: internet, but not this machine. pasta starts a tiny "holder"
 # in a new network namespace; bwrap is then started inside that namespace
 # (nsenter), so pasta is not between the terminal and the tool. The namespace
@@ -489,7 +544,7 @@ net_private() {
   err=$(mktemp) || die "[$NAME] cannot create a temp file"
   # env: pasta won't start if SIGPIPE is ignored (as under a Python parent)
   # shellcheck disable=SC2016
-  coproc NET { exec setsid env --default-signal=PIPE "$P_PASTA" -q -f --config-net -t "$o" -u none -T "$t" -U none --no-map-gw -- \
+  coproc NET { exec 6>&-; exec setsid env --default-signal=PIPE "$P_PASTA" -q -f --config-net -t "$o" -u none -T "$t" -U none --no-map-gw -- \
     /bin/bash -c 'ip=$1; shift
       mine=$("$ip" -o addr show) || exit 1
       for a; do
@@ -533,10 +588,7 @@ if [[ $T_TYPE == gui || $RUNS_GUI == 1 ]]; then
   # tool can run many times side by side. fd 9 holds a lock on the folder;
   # bwrap and everything inside inherit it, so it is free only when the last
   # process of this run has ended. Then the next launch deletes the folder.
-  act_mkdir "$P_RUNTIME_DIR" 700; chmod 700 "$P_RUNTIME_DIR"
-  while IFS= read -r -d '' d; do                 # leftovers of ended runs
-    flock -n "$d" true 2>/dev/null && rm -rf -- "$d"
-  done < <(find "$P_RUNTIME_DIR" -mindepth 1 -maxdepth 1 -type d -name '.run-*' -mmin +1 -print0 2>/dev/null)
+  run_dirs
   BOX=$(mktemp -d "$P_RUNTIME_DIR/.run-$NAME.XXXXXX") || die "[$NAME] cannot create $P_RUNTIME_DIR"
   exec 9<"$BOX"; flock 9
   mkdir -m 700 "$BOX/run" "$BOX/tmp"

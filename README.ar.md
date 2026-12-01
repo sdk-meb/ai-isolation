@@ -15,6 +15,7 @@
 |---|---|---|---|
 | الجدران | `bwrap` (bubblewrap) | أي الملفات والعمليات والأجهزة الموجودة للأداة | مرة واحدة، عند البدء |
 | الحارس (اختياري) | `aisup` (إشعار المستخدم في `seccomp USER_NOTIF`) | أي البرامج التي يجوز للأداة **تنفيذها**: السماح أو المنع أو سؤالك | عند كل `execve` / `execveat` |
+| الصوت | `aiaudio` | الميكروفون ومكبر الصوت: سماح أو رفض أو سؤالك | عند بدء تسجيل أو تشغيل |
 
 ---
 
@@ -55,9 +56,10 @@ ai-sandbox <tool> [args]        reads ~/.config/ai-sandbox/tools.conf
 | `lib.sh` و `check.sh` و `shell-hook.sh` و `completion.zsh` | `/usr/local/lib/ai-sandbox/` | `~/.local/lib/ai-sandbox/` | محلل الإعدادات، واختبارات الجدران، وخطّاف إعادة التغليف بعد التحديث، وإكمال TAB في zsh (يحمّله الخطّاف في zsh: الأوامر، وأدواتك، و `--all`/`secrets`، وخيارات undo ومعرّفات التشغيلات المفتوحة). |
 | `paths.conf` | `/usr/local/lib/ai-sandbox/` | `~/.local/lib/ai-sandbox/` | **كل الأسماء والمجلدات وأسماء الملفات والبرامج التي تستخدمها السكربتات** (مجلدات التثبيت، ومواقع الحالة والإعدادات، والبادئة `.ai-real-`، و `bwrap`/`zenity`/`cc`، وتركيبات النظام للقراءة فقط، ومجلدات البحث...). لا يحتوي الكود على أي منها. يفشل بشكل مغلق: مفتاح مفقود أو سطر غير مفهوم يوقف كل البرامج. غيّر الأسماء *قبل* التثبيت. يكتب المثبّت مجلد المكتبة في السكربتات المثبّتة (`LIB_DIR=`) ومسار أداة الإدارة في خطّاف الصدفة (`ADMIN=`). |
 | `aisup.c` | `/usr/local/lib/ai-sandbox/aisup` | `~/.local/lib/ai-sandbox/aisup` | مشرف تنفيذ `seccomp`. يُبنى إذا توفر `libseccomp-dev` و `cc`. |
+| `aiaudio.c` | `/usr/local/lib/ai-sandbox/aiaudio` | `~/.local/lib/ai-sandbox/aiaudio` | حارس الميكروفون ومكبر الصوت. يُبنى إذا توفر `cc`. |
 | `tools.conf` و `policy.conf` | `/usr/local/lib/ai-sandbox/` | `~/.local/lib/ai-sandbox/` | **الافتراضيات**، تُنسخ إلى إعدادات كل مستخدم عند أول استخدام. |
 | `install.sh` / `uninstall.sh` | — | — | `install.sh` يثبّت (انظر أعلاه؛ يشغّل نسخة المصدر من `ai-sandbox-admin`). `uninstall.sh` اختصار لـ `ai-sandbox-admin uninstall`. |
-| `Makefile` | — | — | يبني `./aisup` محليا، للتطوير فقط. |
+| `Makefile` | — | — | يبني `./aisup` و `./aiaudio` محليا، للتطوير فقط. |
 
 لكل مستخدم، ودائما في مجلده الشخصي:
 
@@ -83,7 +85,8 @@ ai-sandbox <tool> [args]        reads ~/.config/ai-sandbox/tools.conf
 su -
 apt install bubblewrap                    # مطلوب
 apt install passt                         # من أجل net = private
-apt install libseccomp-dev gcc zenity     # اختياري: aisup ومربع حواره
+apt install libseccomp-dev gcc zenity     # اختياري: aisup والصوت ومربعات الحوار
+apt install libnotify-bin                 # اختياري: إشعار "is using your microphone"
 cd /home/<you>/Workspace/sh-scripts/ai-isolation-setup
 bash install.sh
 exit
@@ -91,7 +94,7 @@ exit
 
 تثبيت الجذر:
 - ينسخ البرامج والإعدادات الافتراضية إلى `/usr/local`
-- يبني `aisup`
+- يبني `aisup` و `aiaudio`
 - يضيف خطّاف إعادة التغليف إلى `/etc/zsh/zshrc` و `/etc/bash.bashrc`
 
 وهو **لا يمس أي مجلد شخصي**. بعد ذلك يشغّل كل مستخدم هذا الأمر مرة واحدة بصفته نفسه:
@@ -147,7 +150,7 @@ claude                   # معزولة
 | `uninstall` | الجذر: تثبيت النظام؛ المستخدم: تثبيت المستخدم | يزيل البرامج. تثبيت المستخدم يشغّل أيضا `remove --all` ويسأل قبل حذف `~/.config/ai-sandbox`. قبل إلغاء تثبيت الجذر، على المستخدمين تشغيل `remove --all`. |
 | `add [name]` | أنت | إضافة تفاعلية (انظر أدناه). |
 | `remove <name>` | أنت | يعيد البرنامج الحقيقي (ويزيل تحويل `dpkg`)، ثم يحذف قسم الأداة. يُسجَّل، بحيث يعيده `ai-sandbox-undo last`. تُحفظ بيانات الأداة. |
-| `update [name]` | أنت | يغيّر أداة أضفتها من قبل عبر قائمة، دون تعديل `tools.conf` يدويا: المشروع، النوع، إضافة/حذف مسارات `rw` / `ro` / `rw-file` (الأسرار مرفوضة)، الوسائط، `env-pass`، aisup، `runs`، ملف `policy` / `secrets` الخاص بها. يعرض الفرق، ويفحصه كما يفعل `add`، ويسأل قبل الحفظ. يُسجَّل: يعكسه `ai-sandbox-undo last`. أما البرامج (`exec`/`wrapped`) فتُغيَّر بـ `remove` ثم `add`. |
+| `update [name]` | أنت | يغيّر أداة أضفتها من قبل عبر قائمة، دون تعديل `tools.conf` يدويا: المشروع، النوع، إضافة/حذف مسارات `rw` / `ro` / `rw-file` (الأسرار مرفوضة)، الوسائط، `env-pass`، aisup، `runs`، الشبكة، الميكروفون، مكبر الصوت، ملف `policy` / `secrets` الخاص بها. يعرض الفرق، ويفحصه كما يفعل `add`، ويسأل قبل الحفظ. يُسجَّل: يعكسه `ai-sandbox-undo last`. أما البرامج (`exec`/`wrapped`) فتُغيَّر بـ `remove` ثم `add`. |
 | `update secrets` | الجذر أو أنت | نفس الشيء لقواعد الأسرار: إضافة `deny`، أو إظهار مدخل مدمج بـ `allow`، أو حذف قاعدة. الجذر يعدّل `/etc/ai-sandbox/secrets.conf`؛ وأنت `~/.config/ai-sandbox/secrets.conf` (تثبيت الجذر: `deny` فقط). القاعدة التي لا تُفهم تُرفض قبل الحفظ. |
 | `remove --all` | أنت | يعيد كل البرامج الحقيقية. تُحفظ الإعدادات. |
 | `list` | أنت | يعرض كل أداة، وما يمكنها رؤيته (المشروع و `rw` و `ro` و `runs` و aisup) وحالتها: `boxed` (معزولة)، `not-synced` (في `tools.conf` لكنها غير مغلّفة بعد: تعمل دون عزل)، `replaced` (كتب تحديث فوق الغلاف)، `orphan` (البرنامج الحقيقي غير موجود)، `missing` (غير مثبتة)، `removed` (أُخرجت بـ `remove`؛ ويعرض معرّف `ai-sandbox-undo` لإعادتها). ثم يعرض تغليف أدوات `not-synced` / `replaced` (`sudo` للمجلدات المملوكة للجذر). لا يغيّر شيئا إلا إذا وافقت. شغّله بعد تعديل `tools.conf` يدويا. |
@@ -192,6 +195,8 @@ env-pass = ANTHROPIC_API_KEY      # يُنسخ من بيئتك
 exec-allow = /usr/share/x/*       # قاعدة سماح إضافية في aisup                (قابل للتكرار)
 exec-newest = ~/.local/share/claude/versions/*   # يشغّل أحدث نسخة موجودة هناك
 aisup = no                        # نعم = يعمل تحت مشرف التنفيذ
+mic = ask                         # no | ask | yes  (انظر الميكروفون ومكبر الصوت)
+speaker = ask                     # no | ask | yes
 net = private                     # private | host | none  (انظر الشبكة)
 host-ports = 5432                 # private: منافذ من localhost لديك يمكنها استخدامها (قابل للتكرار)
 open-ports = 3000                 # private: منافذها التي يمكنك فتحها على localhost   (قابل للتكرار)
@@ -319,6 +324,35 @@ secrets = secrets-claude.conf     # قواعد الأسرار الخاصة به�
 
 ---
 
+## الميكروفون ومكبر الصوت
+
+```ini
+[claude]
+mic = ask        # no | ask | yes
+speaker = yes    # no | ask | yes
+```
+
+إذا لم يُضبط في أي مكان فالقيمة `no` (`audio-unset` في `paths.conf`). يمكن كتابتهما كسطرين عامين، أو استخدام `ai-sandbox-admin update <tool>` ← microphone / speaker. يُطبَّق من البدء التالي.
+
+- **`ask`** يفتح مربع حوار عندما *تبدأ* الأداة التسجيل أو التشغيل:
+  - **Allow**: حتى تُغلق الأداة.
+  - **Only now**: لهذا التسجيل أو التشغيل فقط.
+  - **Deny** (الزر الافتراضي، وكذلك عدم الرد خلال 60 ثانية): رفض، ولا يمكنها السؤال مجددا لمدة 30 ثانية.
+- **`yes`**: دون مربع حوار. كل تسجيل يبدأ دون سؤال يُظهر إشعارا: "claude is using your microphone".
+- **السجل:** `~/.local/state/aiaudio.log`. الإدخالات الكبيرة أتت منك.
+
+**كيف يعمل.** لا ترى الأداة خادم الصوت لديك أبدا. إعطاؤها مقبس PipeWire/PulseAudio يعني السماح بالميكروفون ومكبر الصوت معا، وتسجيل ما تشغّله برامجك الأخرى، وتحميل الوحدات، وتغيير صوت البرامج الأخرى. بدلا من ذلك يعمل `aiaudio` في الخارج، ويعطي الأداة مقبسا خاصا (`PULSE_SERVER`)، ويقرأ كل طلب، ولا يمرر إلا المسموح:
+- **الميكروفون ومكبر الصوت الافتراضيان فقط.** اخترهما من إعدادات سطح المكتب؛ الجهاز المختار داخل الأداة يُتجاهل.
+- **لا monitor أبدا** (ما تشغّله البرامج الأخرى)، مهما كانت طريقة الطلب.
+- **تياراتها هي فقط** يمكن تغييرها أو عرضها. لا وحدات، ولا مستوى صوت النظام، ولا الجهاز الافتراضي.
+- لا ذاكرة مشتركة ولا واصفات ملفات. والطلب غير المفهوم يغلق الاتصال.
+
+تعمل البرامج التي تستخدم PulseAudio أو ALSA (Electron و Firefox و `ffmpeg` و `arecord` و `paplay`). ولا تعمل البرامج التي تستخدم PipeWire الأصلي فقط (`pw-cat`) أو JACK. والأداة المذكورة في `runs =` لأداة أخرى تستخدم `mic` / `speaker` الخاصين بتلك الأداة.
+
+بعد السماح بتسجيل لا يُفحص مجددا حتى يتوقف. ولسحب "Allow" أغلق الأداة.
+
+---
+
 ## مشرف التنفيذ (aisup)
 
 يُشغَّل لكل أداة مع `aisup = yes`، أو لتشغيل واحد مع `AISUP=1`. إذا كان مطلوبا لكنه غير مبني، ترفض الأداة البدء.
@@ -381,6 +415,8 @@ ai-sandbox ─► aisup (outside the sandbox, supervisor)
 | `net = private needs 'pasta'` | `apt install passt`. |
 | `no DNS server it could reach` | محلل الأسماء لديك يعمل على localhost ولم يُعثر على الخادم خلفه. عيّن `net-dns` في `paths.conf` إلى عنوان IP. |
 | صفحة تسجيل الدخول لا تعود إلى الأداة، أو خادم تطوير لا يفتح | أضف منفذه إلى `open-ports`، أو الصق رمز الدخول في الأداة. |
+| `aiaudio is not installed: no microphone, no sound` | `apt install gcc`، ثم شغّل `bash install.sh` مرة أخرى. |
+| لا صوت ولا مربع حوار | `mic` / `speaker` قيمته `no` أو غير مضبوط، أو رفضته قبل أقل من 30 ثانية. انظر `~/.local/state/aiaudio.log`. |
 | `aisup is not installed` | `apt install libseccomp-dev gcc`، ثم شغّل التثبيت مرة أخرى. |
 | Cursor: *SUID sandbox helper … not configured* | غير مطلوب على `Debian 12`: بيئة `Chromium` المعزولة تعمل داخل `bwrap` (مُختبر). إذا منعته نواتك مع ذلك، أضف `--no-sandbox` إلى `args` في `[cursor]` وشغّل `ai-sandbox-admin list`؛ فـ `bwrap` ما يزال الجدار. |
 | `cursor .` يفتح `cli.js` كملف | تثبيت `ai-sandbox` لديك أقدم من إصلاح سطر أوامر `Electron`. أعد تشغيل التثبيت. |
@@ -449,7 +485,7 @@ su -; ai-sandbox-admin uninstall [--purge]   # تثبيت الجذر (كل مس�
 
 ```sh
 ls -d ~/.config/ai-sandbox ~/.local/lib/ai-sandbox ~/.local/state/ai-sandbox \
-      ~/.local/state/aisup.log ~/.local/bin/ai-sandbox* "$XDG_RUNTIME_DIR/ai-sandbox" \
+      ~/.local/state/aisup.log ~/.local/state/aiaudio.log ~/.local/bin/ai-sandbox* "$XDG_RUNTIME_DIR/ai-sandbox" \
       /usr/local/lib/ai-sandbox /usr/local/bin/ai-sandbox* /var/lib/ai-sandbox /etc/ai-sandbox 2>/dev/null
 grep -n 'ai-sandbox' ~/.bashrc ~/.zshrc /etc/bash.bashrc /etc/zsh/zshrc 2>/dev/null   # أسطر الخطّاف
 find ~/.local/bin ~/.local/share /usr/local /usr/share /opt -maxdepth 3 -name '.ai-real-*' 2>/dev/null   # برامج منقولة
