@@ -399,7 +399,7 @@ Not set anywhere = `no` (`audio-unset` in `paths.conf`). Both can be global line
   - **Allow**: until this run of the tool closes.
   - **Only now**: this recording or playback only.
   - **Deny** (the default button; also no answer in 60 s): refused, and it can't ask again for 30 s.
-- **`yes`**: no dialog. Every recording that starts without one shows a desktop notification, "claude is using your microphone".
+- **`yes`**: no dialog. Every recording that starts without one shows a desktop notification, "claude is using your microphone". It replaces the previous one from the same tool instead of adding another to the notification list; a different tool or a different kind of notice gets its own.
 - **Log:** `~/.local/state/aiaudio.log`. UPPERCASE entries came from you.
 
 **How it works.** The tool never sees your sound server. Giving it the PipeWire/PulseAudio socket would allow both microphone and speaker, recording what your other programs play, loading modules, and changing other programs' sound. Instead, `aiaudio` runs outside, gives the tool its own socket (`PULSE_SERVER`), reads every request, and forwards only what is allowed:

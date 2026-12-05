@@ -373,13 +373,35 @@ static int ask_user(int kind)
     return 0;
 }
 
-/* Recording without a dialog: at least you see it. One at a time. */
-static void notice(void)
+/* Recording without a dialog: at least you see it. One at a time.
+ *
+ * The same notice REPLACES the last one instead of piling up in the list:
+ * its id (notify-send -p) is kept in $XDG_RUNTIME_DIR, one file per context
+ * (tool + what it is about), and handed back with -r. A new context gets its
+ * own file, so its own notification. The runtime dir is emptied at logout, so
+ * an id never outlives the notification server's session (where it could
+ * name another program's notification). Daemons that stack by tag (dunst,
+ * notify-osd) get the same key as a hint. Without -p/-r: a plain notice. */
+static const char notify_sh[] =
+    "n=$1 key=$2; shift 2; d=${XDG_RUNTIME_DIR:-/tmp}/ai-sandbox-notify; f=$d/$key\n"
+    "mkdir -p -m 700 \"$d\" 2>/dev/null\n"
+    "id=$(cat \"$f\" 2>/dev/null); case $id in ''|*[!0-9]*) id=0;; esac\n"
+    "new=$(\"$n\" -p -r \"$id\" -h \"string:x-dunst-stack-tag:$key\""
+    " -h \"string:x-canonical-private-synchronous:$key\" \"$@\") || exec \"$n\" \"$@\"\n"
+    "case $new in ''|*[!0-9]*) ;; *) printf '%s\\n' \"$new\" > \"$f.$$\" && mv -f \"$f.$$\" \"$f\";; esac\n";
+
+static void notice(const char *what)
 {
     if (!notify[0] || notify_pid > 0) return;
-    char text[200];
+    char text[200], key[200];
     snprintf(text, sizeof text, "%s is using your microphone", tool);
-    char *argv[] = { notify, "-a", tool, "-i", "audio-input-microphone", "--", title, text, NULL };
+    /* key: ai-sandbox-<tool>-<what>, only [A-Za-z0-9._-] (it is a file name) */
+    snprintf(key, sizeof key, "ai-sandbox-%s-%s", tool, what);
+    for (char *k = key; *k; k++)
+        if (!((*k >= 'a' && *k <= 'z') || (*k >= 'A' && *k <= 'Z') || (*k >= '0' && *k <= '9')
+              || *k == '.' || *k == '-' || *k == '_')) *k = '_';
+    char *argv[] = { "sh", "-c", (char *)notify_sh, "aiaudio-notify", notify, key,
+                     "-a", tool, "-i", "audio-input-microphone", "--", title, text, NULL };
     notify_pid = spawn(argv, NULL);
 }
 
@@ -400,7 +422,7 @@ static void create(struct conn *c, int kind, uint32_t tag, const unsigned char *
     if (p == YES) {
         if (!forward_create(c, kind, tag, d, n)) { refuse(c, tag); return; }
         log_line("allow", what[kind]);
-        if (kind == MIC) notice();
+        if (kind == MIC) notice("mic");
         return;
     }
     int queued = 0;
