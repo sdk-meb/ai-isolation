@@ -84,6 +84,7 @@ Per user, always in your home:
 su -
 apt install bubblewrap                    # required
 apt install passt                         # for net = private
+apt install xdg-dbus-proxy                # for sync = … (gui tools follow your settings live)
 apt install libseccomp-dev gcc zenity     # optional: aisup, sound, the ask dialogs
 apt install libnotify-bin                 # optional: "is using your microphone" notices
 cd /home/<you>/Workspace/sh-scripts/ai-isolation-setup
@@ -194,6 +195,8 @@ project = cwd                     # cwd | /dir   (read-write work area)
 rw = ~/.claude                    # read-write dir, created if missing   (repeatable)
 rw-file = ~/.claude.json          # read-write file, created if missing  (repeatable)
 ro = ~/.local/share/claude        # read-only dir, skipped if missing    (repeatable)
+share = dconf fonts icons         # desktop settings it sees, as at start (see Desktop settings)
+sync = theme                      # … and follows live (gui tools)
 args = --flag                     # always passed to the program
 env-set = DISABLE_AUTOUPDATER=1   # set inside                            (repeatable)
 env-pass = ANTHROPIC_API_KEY      # copied in from your environment
@@ -220,7 +223,7 @@ secrets = secrets-claude.conf     # its own secrets rules, INSTEAD of secrets.co
   aisup = no                  # … except this one
   env-pass                    # and gets no HTTPS_PROXY
   ```
-- **Every line is checked**, at every start and by `add`, `update`, `list`. A wrong one gives `config error: tools.conf:12 [claude]: type = window: must be cli or gui`: an unknown key, a value missing or not matching its rule (`type` cli|gui, `aisup` yes|no, `net` private|host|none, ports 1-65535, paths full `/…` or `~/…`, `env-set` NAME=VALUE, `env-pass` variable names, `exec-allow` /… or *…, `runs` existing tools, `policy`/`secrets` existing files), a single-value key set twice, no `exec`, a bad `[section]` name. The tool then doesn't start (without a terminal: an error dialog), `list` shows it as `broken`, and the error is appended to `~/.local/state/ai-sandbox/errors.log` (also every refused start).
+- **Every line is checked**, at every start and by `add`, `update`, `list`. A wrong one gives `config error: tools.conf:12 [claude]: type = window: must be cli or gui`: an unknown key, a value missing or not matching its rule (`type` cli|gui, `aisup` yes|no, `net` private|host|none, ports 1-65535, paths full `/…` or `~/…`, `env-set` NAME=VALUE, `env-pass` variable names, `exec-allow` /… or *…, `runs` existing tools, `share`/`sync` items listed in `paths.conf` `shareable` (`share` of an item that has only a live part, like `notify`, is refused: use `sync`), `policy`/`secrets` existing files), a single-value key set twice, no `exec`, a bad `[section]` name. The tool then doesn't start (without a terminal: an error dialog), `list` shows it as `broken`, and the error is appended to `~/.local/state/ai-sandbox/errors.log` (also every refused start).
 - `shell` is a reserved name.
 - A section without `wrapped =` is skipped by `list` with a warning (nothing would start it sandboxed).
 - **Several programs in one tool:** repeat `exec =` + `wrapped =` as pairs, in order (the Nth `exec` is the real program behind the Nth `wrapped`). The first pair is the main program; `exec-newest` only applies to it. The numbers must match, or the section is refused.
@@ -232,7 +235,7 @@ secrets = secrets-claude.conf     # its own secrets rules, INSTEAD of secrets.co
   wrapped = /usr/share/devin-desktop/bin/devin-desktop
   ```
   An extra program's wrapper runs `ai-sandbox run --via <its path> <tool>`, and the launcher only accepts a `--via` path listed in that section. Inside the sandbox every `wrapped` path is its real program again, so the programs can call each other (the CLI script runs the app binary, not a second sandbox). `list`, `remove` and the shell hook handle every pair.
-- **`runs = B C …`**: this tool starts those sandboxed tools (an editor runs `copilot`, a CLI runs a GUI app). They run inside *this* tool's sandbox, so it also gets their `rw`, `rw-file`, `ro`, `env-set`, `env-pass`, `exec-allow`, `host-ports` and `open-ports` (but keeps its own `net`), all through the same secret checks. If one of them is `type = gui`, a `cli` tool also gets the GUI parts (Wayland socket, GPU, `/sys` read-only, runtime dir; its `/tmp` stays fresh). With no Wayland session it warns and starts anyway, without them. An unknown name is ignored with a warning.
+- **`runs = B C …`**: this tool starts those sandboxed tools (an editor runs `copilot`, a CLI runs a GUI app). They run inside *this* tool's sandbox, so it also gets their `rw`, `rw-file`, `ro`, `env-set`, `env-pass`, `exec-allow`, `host-ports`, `open-ports`, `share` and `sync` (but keeps its own `net`), all through the same secret checks. If one of them is `type = gui`, a `cli` tool also gets the GUI parts (Wayland socket, GPU, `/sys` read-only, runtime dir; its `/tmp` stays fresh). With no Wayland session it warns and starts anyway, without them. An unknown name is ignored with a warning.
   ```ini
   [code]
   wrapped = /usr/bin/code
@@ -304,7 +307,7 @@ The launcher refuses to use `/`, `/home`, `/usr`, `/etc`, `/tmp` or `$HOME` as t
 **`gui` tools also get:**
 - The Wayland socket and `/dev/dri` (GPU), plus read-only `/sys`.
 - Their own runtime dir and `/tmp` for each run, under `$XDG_RUNTIME_DIR/ai-sandbox/.run-<tool>.*/`, deleted by a later launch once that run has ended.
-- **No X11** and **no D-Bus or keyring**.
+- **No X11**, **no keyring**, and **no D-Bus** except the filtered bus of a `sync` item (see [Desktop settings](#desktop-settings-share--sync)).
 - **The app's own CLI works** (`cursor .`, `cursor file.py`, `cursor --version`, `cursor --install-extension …`). `/usr/bin/cursor` is a script that runs the wrapped binary with `ELECTRON_RUN_AS_NODE=1` and `cli.js`. The launcher keeps that variable (and skips `args`, which are Electron flags). Then:
   - The window that `cli.js` opens keeps running after `cli.js` exits, in the same sandbox. That sandbox ends when its last process ends.
   - The terminal gets `cli.js`'s output and exit code right away. `$(cursor --version)` and `cursor . | cat` return too.
@@ -312,6 +315,52 @@ The launcher refuses to use `/`, `/home`, `/usr`, `/etc`, `/tmp` or `$HOME` as t
   - Windows opened this way don't get `args`. Electron picks Wayland by itself, and with no keyring inside it stores secrets the basic way.
 
 **Never visible:** `~/.ssh`, `~/.gnupg`, `~/.aws`, browser profiles, shell history, other tools' tokens, `SSH_AUTH_SOCK`, and **the sandbox config**. So `git push` and `ssh` must be done outside the sandbox.
+
+### Desktop settings: share / sync
+
+A tool's home is empty, so by default it doesn't see your theme, fonts or icons. You decide, item by item, what it gets:
+
+| In `tools.conf` | The tool gets | It follows your changes? |
+|---|---|---|
+| item not listed | nothing | — |
+| `share = ITEM …` | the item's files (read-only) and env vars | no: it sees the settings it started with |
+| `sync = ITEM …` | the same, plus the item's live channel | yes, at once (gui tools; a cli tool gets the `share` part) |
+
+```ini
+share = dconf fonts icons     # global: every tool …
+sync = theme
+
+[claude]
+share =                       # … except claude: nothing shared
+sync =
+
+[cursor]
+share = fonts                 # cursor: only fonts, and the theme live
+```
+
+A tool's own `share` / `sync` line replaces the global one (like every key); `share =` alone = none. If an item is in both, `sync` wins. A new `tools.conf` starts with `share = dconf fonts icons` and `sync = theme`; an older one shares nothing until you add them.
+
+**The items** are data, not code: `shareable` and `share-<item>` in `paths.conf`. Each item is a list of parts:
+
+| Part | Meaning |
+|---|---|
+| `ro:PATH` | a read-only file or folder; skipped if missing. It joins the tool's `ro`, so the secret checks still refuse anything in your secrets list |
+| `env:NAME` | copied in when set |
+| `bus:RULE` | an `xdg-dbus-proxy` rule; used only by `sync` |
+
+| Item | `share` | `sync` adds |
+|---|---|---|
+| `theme` | GTK 3/4 `settings.ini` and `gtk.css`, `GTK_THEME` | the desktop portal's read-only Settings (dark/light, accent, fonts) and its `SettingChanged` signal: Electron and GTK4 apps switch as soon as you run `gsettings set org.gnome.desktop.interface color-scheme prefer-dark` |
+| `dconf` | `~/.config/dconf`: **all** your gsettings, read-only (GTK3 apps read their theme there) | — |
+| `fonts` | `~/.config/fontconfig`, `~/.local/share/fonts`, `~/.fonts` | — |
+| `icons` | `~/.local/share/icons`, `~/.icons`, `XCURSOR_THEME`, `XCURSOR_SIZE` | — |
+| `notify` | — (`sync` only) | desktop notifications: the app can show pop-ups |
+
+Add your own item by naming it in `shareable` and giving it a `share-<name>` line.
+
+**How sync works.** A gui tool with synced bus parts gets a filtered copy of your session bus, made by `xdg-dbus-proxy` (the way Flatpak does it). Only the `bus:` rules of its synced items get through; everything else on the bus is unreachable: the keyring, the file chooser, screen cast, other apps. Its socket is `$XDG_RUNTIME_DIR/bus` inside (`inside-bus` in `paths.conf`), and the proxy ends with the sandbox's last process. If `xdg-dbus-proxy` is missing or fails, the tool warns and starts anyway with the `share` part only, never with an open bus.
+
+In VS Code-based editors, the theme follows the system only with `window.autoDetectColorScheme` on.
 
 ---
 
@@ -425,6 +474,8 @@ ai-sandbox ─► aisup (outside the sandbox, supervisor)
 | `run this as your normal user` | `add`, `remove` and `list` manage *your* config. Leave the root shell first. |
 | `root already installed it system-wide` | No user install is needed. Just run `ai-sandbox-admin list`. |
 | `net = private needs 'pasta'` | `apt install passt`. |
+| `sync = … only shares, it won't follow changes` | `apt install xdg-dbus-proxy`; or it was started without a desktop session bus (`DBUS_SESSION_BUS_ADDRESS` unset). The shared files still work. |
+| An app doesn't follow dark/light | Add `sync = theme` (and `share = dconf` for GTK3 apps) to the tool or the global lines; in VS Code-based editors also turn on `window.autoDetectColorScheme`. |
 | `no DNS server it could reach` | Your resolver runs on localhost and its upstream wasn't found. Set `net-dns` in `paths.conf` to an IP. |
 | A login page can't return to the tool, or a dev server doesn't open | Add its port to `open-ports`, or paste the login code into the tool. |
 | `aiaudio is not installed: no microphone, no sound` | `apt install gcc`, then run `bash install.sh` again. |

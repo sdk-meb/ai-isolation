@@ -79,7 +79,7 @@ paths_load() {
              check-script hook-script completion-script log-file state-backups state-created xdg-config \
              xdg-state xdg-data xdg-cache xdg-runtime system-bin system-lib system-etc \
              system-state system-rc user-bin user-lib user-rc user-conf user-state \
-             runtime-dir aisup-log desktop-user bwrap dialog pasta nsenter ip \
+             runtime-dir aisup-log desktop-user bwrap dialog pasta nsenter ip dbus-proxy inside-bus shareable \
              net-unset net-dns net-resolv net-resolv-up \
              audio-guard src-audio-guard audio-title audio-log notify audio-unset audio-socket \
              audio-ask-time audio-deny-time inside-audio inside-alsa \
@@ -183,8 +183,8 @@ err_log() {
 
 # Keys a tool may set, and which of them may also be GLOBAL (a default for
 # every tool, written above the first [section]; a tool's own line wins).
-CONF_KEYS=" exec wrapped exec-newest type project aisup mic speaker net host-ports open-ports args env-set env-pass exec-allow ro rw rw-file runs policy secrets "
-CONF_GLOBAL=" type project aisup mic speaker net host-ports open-ports args env-set env-pass exec-allow ro rw rw-file policy secrets "
+CONF_KEYS=" exec wrapped exec-newest type project aisup mic speaker net host-ports open-ports args env-set env-pass exec-allow ro rw rw-file share sync runs policy secrets "
+CONF_GLOBAL=" type project aisup mic speaker net host-ports open-ports args env-set env-pass exec-allow ro rw rw-file share sync policy secrets "
 CONF_ONCE=" exec-newest type project aisup mic speaker net policy secrets "     # at most one line each
 CONF_NEEDED=" exec type project aisup "   # must end up with a value (tool or global)
 
@@ -232,6 +232,14 @@ conf_set() {
                  T_ENVPASS+=("${words[@]}") ;;
     exec-allow)  [[ $v == /* || $v == '*'* ]] || { REPLY="a glob of full paths (/... or *...)"; return 1; }
                  T_EXECALLOW+=("$v") ;;
+    share|sync)  read -ra words <<<"${v//,/ }"
+                 for w in "${words[@]}"; do
+                   share_parts "$w" || return 1
+                   if [[ $k == share && ${#SHARE_RO[@]} == 0 && ${#SHARE_ENV[@]} == 0 ]]; then
+                     REPLY="'$w' has nothing to share, it can only be synced (sync = $w)"; return 1
+                   fi
+                 done
+                 if [[ $k == share ]]; then T_SHARE+=("${words[@]}"); else T_SYNC+=("${words[@]}"); fi ;;
     runs)        read -ra words <<<"${v//,/ }"
                  for w in "${words[@]}"; do
                    [[ " $CONF_SECS " == *" $w "* ]] || { REPLY="no tool [$w]"; return 1; }
@@ -242,6 +250,34 @@ conf_set() {
                  if [[ $k == policy ]]; then T_POLICY=$w; else T_SECRETS=$w; fi ;;
     *) REPLY="unknown key (see the top of $P_TOOLS_FILE)"; return 1 ;;
   esac
+}
+
+# Desktop settings a tool may share or sync (tools.conf: share = / sync =).
+# The items are data, in paths.conf: `shareable` names them, `share-<item>`
+# lists their parts (ro:PATH, env:NAME, bus:RULE).
+# share_parts ITEM  ->  SHARE_RO / SHARE_ENV / SHARE_BUS = its parts; status 1
+# with REPLY = what is wrong (unknown item, a part not understood)
+share_parts() {
+  local w=$1 var p
+  local -a parts
+  SHARE_RO=() SHARE_ENV=() SHARE_BUS=()
+  if [[ ! $w =~ ^[a-z][a-z0-9-]*$ || " $P_SHAREABLE " != *" $w "* ]]; then
+    REPLY="'$w' is not shareable (paths.conf shareable: $P_SHAREABLE)"; return 1
+  fi
+  var=P_SHARE_${w//-/_}; var=${var^^}
+  [[ -n ${!var:-} ]] || { REPLY="paths.conf has no 'share-$w'"; return 1; }
+  read -ra parts <<<"${!var}"
+  for p in "${parts[@]}"; do
+    case $p in
+      ro:?*)  home_of "${p#ro:}"
+              [[ $REPLY == /* ]] || { REPLY="paths.conf share-$w: '$p' is not a full path"; return 1; }
+              SHARE_RO+=("$REPLY") ;;
+      env:?*) [[ ${p#env:} =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { REPLY="paths.conf share-$w: '$p' is not a variable name"; return 1; }
+              SHARE_ENV+=("${p#env:}") ;;
+      bus:?*) SHARE_BUS+=("${p#bus:}") ;;
+      *)      REPLY="paths.conf share-$w: '$p' not understood (ro:PATH, env:NAME or bus:RULE)"; return 1 ;;
+    esac
+  done
 }
 
 # conf_load FILE NAME  ->  fills the T_* variables from section [NAME], with
@@ -261,7 +297,7 @@ conf_load() {
   # T_EXECS[i] is the real program behind the wrapper at T_WRAPS[i].
   # T_EXEC/T_WRAPPED = the first pair (the main program).
   T_EXEC="" T_TYPE="" T_PROJECT="" T_AISUP="" T_MIC="" T_SPEAKER="" T_NET="" T_WRAPPED="" T_EXECNEWEST="" T_POLICY="" T_SECRETS=""
-  T_HOSTPORTS=() T_OPENPORTS=() T_EXECS=() T_WRAPS=() T_RUNS=() T_ARGS=() T_RO=() T_RW=() T_RWFILE=() T_ENVSET=() T_ENVPASS=() T_EXECALLOW=()
+  T_HOSTPORTS=() T_OPENPORTS=() T_EXECS=() T_WRAPS=() T_RUNS=() T_ARGS=() T_RO=() T_RW=() T_RWFILE=() T_ENVSET=() T_ENVPASS=() T_EXECALLOW=() T_SHARE=() T_SYNC=()
 
   conf_read "$file"
   while IFS= read -r raw; do

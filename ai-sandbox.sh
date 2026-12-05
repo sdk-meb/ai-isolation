@@ -164,7 +164,9 @@ for b in "${T_RUNS[@]}"; do
         for x in "${T_ENVPASS[@]}";   do printf 'env-pass\t%s\n' "$x"; done
         for x in "${T_HOSTPORTS[@]}"; do printf 'host-ports\t%s\n' "$x"; done
         for x in "${T_OPENPORTS[@]}"; do printf 'open-ports\t%s\n' "$x"; done
-        for x in "${T_EXECALLOW[@]}"; do printf 'exec-allow\t%s\n' "$x"; done; }); then
+        for x in "${T_EXECALLOW[@]}"; do printf 'exec-allow\t%s\n' "$x"; done
+        for x in "${T_SHARE[@]}";     do printf 'share\t%s\n' "$x"; done
+        for x in "${T_SYNC[@]}";      do printf 'sync\t%s\n' "$x"; done; }); then
     die "[$NAME] runs = $b, but [$b] has config errors (above)"
   fi
   while IFS=$'\t' read -r k v; do
@@ -178,8 +180,25 @@ for b in "${T_RUNS[@]}"; do
       exec-allow) T_EXECALLOW+=("$v") ;;
       host-ports) T_HOSTPORTS+=("$v") ;;
       open-ports) T_OPENPORTS+=("$v") ;;
+      share)      T_SHARE+=("$v") ;;
+      sync)       T_SYNC+=("$v") ;;
     esac
   done <<<"$got"
+done
+
+# share / sync = desktop settings (items in paths.conf). Their files and env
+# vars join ro / env-pass, so they go through the same secret checks below;
+# the live part of a synced item (bus rules) is set up with the GUI parts.
+SYNC_BUS=()
+for w in "${T_SHARE[@]}" "${T_SYNC[@]}"; do
+  share_parts "$w" || die "[$NAME] share/sync $w: $REPLY"
+  T_RO+=("${SHARE_RO[@]}"); T_ENVPASS+=("${SHARE_ENV[@]}")
+done
+for w in "${T_SYNC[@]}"; do
+  share_parts "$w" || die "[$NAME] sync $w: $REPLY"
+  for x in "${SHARE_BUS[@]}"; do
+    [[ " ${SYNC_BUS[*]} " == *" $x "* ]] || SYNC_BUS+=("$x")
+  done
 done
 # exec-newest: run the newest version in a versions/ folder. Claude Code's
 # updater (and others like it) leaves a non-symlink launcher alone and only
@@ -578,6 +597,34 @@ net_private() {
 ENTER=()
 if [[ $T_NET == private ]]; then net_private; fi
 
+# sync = ITEM: Electron and GTK4 apps read settings like dark/light from the
+# desktop portal on your session bus, and hear there when they change. A
+# synced item gets a filtered copy of that bus (xdg-dbus-proxy, as Flatpak
+# does) where only its bus: rules get through (paths.conf: share-<item>).
+# The proxy watches the other end of fd $r; bwrap inherits it, so the proxy
+# ends with the sandbox's last process. Any failure = no live sync (the
+# shared files stay), never an open bus.
+sync_bus() {
+  local p r line="" what="${T_SYNC[*]}"
+  (( ${#SYNC_BUS[@]} )) || return 0
+  if [[ -z ${DBUS_SESSION_BUS_ADDRESS:-} ]]; then
+    warn "[$NAME] no session bus here: sync = $what only shares, it won't follow changes"; return 0
+  fi
+  if ! p=$(command -v "$P_DBUS_PROXY"); then
+    warn "[$NAME] $P_DBUS_PROXY is not installed (apt install xdg-dbus-proxy): sync = $what only shares, it won't follow changes"
+    return 0
+  fi
+  exec {r}< <(exec 6>&- 8>&-
+    exec setsid "$p" --fd=1 "$DBUS_SESSION_BUS_ADDRESS" "$BOX/run/$P_INSIDE_BUS" --filter "${SYNC_BUS[@]}" 2>"$BOX/dbus.err")
+  IFS= read -r -n 1 -t 5 -u "$r" line || true
+  if [[ $line != x ]]; then
+    exec {r}<&-; line=$(<"$BOX/dbus.err")
+    warn "[$NAME] sync = $what only shares, it won't follow changes: ${line:-$P_DBUS_PROXY gave no answer}"
+    return 0
+  fi
+  add --setenv DBUS_SESSION_BUS_ADDRESS "unix:path=$RT/$P_INSIDE_BUS"
+}
+
 if [[ $T_TYPE != gui && $RUNS_GUI == 1 && -z ${WAYLAND_DISPLAY:-} ]]; then
   warn "[$NAME] runs a gui tool, but there is no Wayland session: its windows won't open"
   RUNS_GUI=0
@@ -602,6 +649,7 @@ if [[ $T_TYPE == gui || $RUNS_GUI == 1 ]]; then
   read -ra list <<<"$P_GUI_RO";      for d in "${list[@]}"; do add --ro-bind "$d" "$d"; done       # hardware detection
   add --setenv XDG_RUNTIME_DIR "$RT" --setenv WAYLAND_DISPLAY "$WAYLAND_DISPLAY"
   add --setenv XDG_SESSION_TYPE wayland
+  sync_bus
 fi
 
 if [[ $NODE_MODE == 1 ]]; then
