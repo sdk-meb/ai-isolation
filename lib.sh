@@ -183,10 +183,12 @@ err_log() {
 
 # Keys a tool may set, and which of them may also be GLOBAL (a default for
 # every tool, written above the first [section]; a tool's own line wins).
-CONF_KEYS=" exec wrapped exec-newest type project aisup mic speaker net host-ports open-ports args env-set env-pass exec-allow ro rw rw-file share sync runs policy secrets "
+CONF_KEYS=" exec wrapped exec-newest run type project aisup mic speaker net host-ports open-ports args env-set env-pass exec-allow ro rw rw-file share sync runs policy secrets "
 CONF_GLOBAL=" type project aisup mic speaker net host-ports open-ports args env-set env-pass exec-allow ro rw rw-file share sync policy secrets "
-CONF_ONCE=" exec-newest type project aisup mic speaker net policy secrets "     # at most one line each
-CONF_NEEDED=" exec type project aisup "   # must end up with a value (tool or global)
+CONF_ONCE=" exec-newest run type project aisup mic speaker net policy secrets "     # at most one line each
+CONF_NEEDED=" type project aisup "   # must end up with a value (tool or global)
+# ... and every tool needs exactly one of: exec (an installed program, wrapped)
+# or run (a command that is not installed: started only by `ai-sandbox NAME`)
 
 # conf_set KEY VALUE  ->  checks VALUE against the rule of KEY and adds it to
 # the T_* variables; status 1 with REPLY = what is wrong. Uses CONF_SECS
@@ -206,6 +208,16 @@ conf_set() {
     exec)        T_EXECS+=("$v"); [[ -n $T_EXEC ]] || T_EXEC=$v ;;
     wrapped)     T_WRAPS+=("$v"); [[ -n $T_WRAPPED ]] || T_WRAPPED=$v ;;
     exec-newest) T_EXECNEWEST=$v ;;
+    run)         # COMMAND [ARGS...]: words split on spaces (no quotes); the
+                 # command = a full path (/..., ~/...) or a name on your PATH
+                 [[ $raw != *[\'\"\\]* ]] || { REPLY="no quotes or backslashes: the words are split on spaces"; return 1; }
+                 read -ra words <<<"$raw"
+                 home_of "${words[0]}"; w=$REPLY
+                 if [[ $w == /* ]]; then [[ $w != *[$'\t\n']* ]] || { REPLY="a path with a tab"; return 1; }
+                 elif [[ ! $w =~ ^[A-Za-z0-9._+-]+$ ]]; then
+                   REPLY="'${words[0]}' is not a full path (/..., ~/...) or a program name"; return 1
+                 fi
+                 T_RUN=("$w" "${words[@]:1}") ;;
     project)     T_PROJECT=$v ;;
     ro)          T_RO+=("$v") ;;
     rw)          T_RW+=("$v") ;;
@@ -296,7 +308,7 @@ conf_load() {
   # exec/wrapped may repeat (several programs of one tool), paired in order:
   # T_EXECS[i] is the real program behind the wrapper at T_WRAPS[i].
   # T_EXEC/T_WRAPPED = the first pair (the main program).
-  T_EXEC="" T_TYPE="" T_PROJECT="" T_AISUP="" T_MIC="" T_SPEAKER="" T_NET="" T_WRAPPED="" T_EXECNEWEST="" T_POLICY="" T_SECRETS=""
+  T_RUN=() T_EXEC="" T_TYPE="" T_PROJECT="" T_AISUP="" T_MIC="" T_SPEAKER="" T_NET="" T_WRAPPED="" T_EXECNEWEST="" T_POLICY="" T_SECRETS=""
   T_HOSTPORTS=() T_OPENPORTS=() T_EXECS=() T_WRAPS=() T_RUNS=() T_ARGS=() T_RO=() T_RW=() T_RWFILE=() T_ENVSET=() T_ENVPASS=() T_EXECALLOW=() T_SHARE=() T_SYNC=()
 
   conf_read "$file"
@@ -352,6 +364,14 @@ conf_load() {
       conf_set "$k" "$val" || { conf_err "$loc [$want]: $k = $val: $REPLY"; return 2; }
     done <<<"${mine[$k]}"
   done
+  # exec (installed, wrapped) or run (not installed): one of them
+  if (( ${#T_RUN[@]} )); then
+    for k in exec wrapped exec-newest; do
+      [[ -z ${mine[$k]:-} ]] || { conf_err "${mine[$k]%%"$US"*} [$want]: '$k' and 'run' don't go together: run = a command that is not installed, exec = an installed program"; return 2; }
+    done
+  elif [[ -z $T_EXEC ]]; then
+    conf_err "$where [$want]: no 'exec' (an installed program) or 'run' (a command that is not installed)"; return 2
+  fi
   # (exec/wrapped keep the order they were written in: pairs)
   if (( (${#T_EXECS[@]} > 1 || ${#T_WRAPS[@]} > 1) && ${#T_EXECS[@]} != ${#T_WRAPS[@]} )); then
     conf_err "$where [$want]: ${#T_EXECS[@]} 'exec' but ${#T_WRAPS[@]} 'wrapped' lines — each wrapped program needs its own exec"
@@ -594,8 +614,11 @@ ensure_conf() {
 #               until the next shell start (hook) or `ai-sandbox-admin list`
 #   orphan      wrapper still there, real program gone (package removed?)
 #   missing     neither the program nor the real one exists
+#   command     run = ...: not installed, nothing to wrap; only
+#               `ai-sandbox NAME` starts it (always sandboxed)
 tool_status() {
   local i w pre st=boxed rank=0 r s
+  (( ! ${#T_RUN[@]} )) || { echo command; return; }
   (( ${#T_WRAPS[@]} )) || { echo not-synced; return; }
   for i in "${!T_WRAPS[@]}"; do
     w=${T_WRAPS[i]} pre=${T_EXECS[i]}
@@ -642,6 +665,7 @@ list_tools() {
     [[ $st != not-synced && $st != replaced ]] || LIST_TODO=$((LIST_TODO + 1))
     w=${T_WRAPPED:-${T_EXEC:-?}}
     more=""; (( ${#T_WRAPS[@]} < 2 )) || more="  (+$(( ${#T_WRAPS[@]} - 1 )) more)"
+    if (( ${#T_RUN[@]} )); then w="${T_RUN[*]}"; more="  (start: $P_NAME $n)"; fi
     printf '  %-12s %-4s %-11s %s%s\n' "$n" "$T_TYPE" "$st" "$(_show "$w")" "$more"
     # what it may see (paths shown with ~)
     local -a see=("project $(_show "$T_PROJECT")")
@@ -677,6 +701,7 @@ list_tools() {
   [[ -z ${used[replaced]:-} ]]   || echo "  replaced    an update put a new program over the wrapper: runs UNSANDBOXED"
   [[ -z ${used[orphan]:-} ]]     || echo "  orphan      real program gone (package removed?): $P_ADMIN remove <tool>"
   [[ -z ${used[missing]:-} ]]    || echo "  missing     the program is not installed"
+  [[ -z ${used[command]:-} ]]    || echo "  command     not installed (run =): nothing wrapped, start it with  $P_NAME <tool>"
   [[ -z ${used[removed]:-} ]]    || echo "  removed     taken out with '$P_ADMIN remove' (its data is kept)"
   [[ -z ${used[broken]:-} ]]     || echo "  broken      error in $P_TOOLS_FILE or a file it names (policy, secrets)"
   return 0

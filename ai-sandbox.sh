@@ -5,6 +5,8 @@
 #   ai-sandbox <tool> [args...]   You rarely type this: the wrapper at the
 #                                 tool's original path runs `ai-sandbox run
 #                                 [--via ORIG] <tool>`, so every caller is sandboxed.
+#                                 A tool with `run = COMMAND` (not installed,
+#                                 no wrapper) is started only this way.
 #   Manage tools with: ai-sandbox-admin
 #
 # Config: ~/.config/ai-sandbox/ (never visible inside).
@@ -143,7 +145,9 @@ if [[ -n $VIA ]]; then
   if (( i > 0 )); then T_EXEC=${T_EXECS[i]} T_WRAPPED=${T_WRAPS[i]} T_EXECNEWEST=""; fi
 fi
 
-[[ $T_EXEC == /* ]] || die "[$NAME] exec must be an absolute path or start with ~/"
+if (( ! ${#T_RUN[@]} )); then
+  [[ $T_EXEC == /* ]] || die "[$NAME] exec must be an absolute path or start with ~/"
+fi
 
 # its own exec rules (policy = FILE): used INSTEAD of policy.conf
 if [[ -n $T_POLICY ]]; then conf_owned "$T_POLICY"; POLICY=$T_POLICY; fi
@@ -203,6 +207,28 @@ done
 # exec-newest: run the newest version in a versions/ folder. Claude Code's
 # updater (and others like it) leaves a non-symlink launcher alone and only
 # drops new versions there, so the renamed <prefix><tool> link would go stale.
+# run = COMMAND ...: a tool that is NOT installed (a source checkout, `npx x`,
+# a test). Nothing is wrapped; only `ai-sandbox NAME` starts it. COMMAND is a
+# full path or a name on YOUR PATH (looked up here, outside): that file, and
+# for a script in your home its folder (an npm package: the whole package),
+# are shown read-only inside; its folder also goes first on PATH there.
+RUN_DIR=""
+if (( ${#T_RUN[@]} )); then
+  T_EXEC=${T_RUN[0]}
+  if [[ $T_EXEC != /* ]]; then
+    T_EXEC=$(type -P -- "$T_EXEC") || die "[$NAME] run = ${T_RUN[*]}: '${T_RUN[0]}' is not on your PATH"
+  fi
+  if is_wrapper "$T_EXEC"; then
+    die "[$NAME] run = ${T_RUN[*]}: $T_EXEC is a sandbox wrapper; to run that tool, use its own name (or runs = <tool>)"
+  fi
+  r=$(readlink -f -- "$T_EXEC" 2>/dev/null) || r=""
+  if [[ $r == "$HOME"/* && $(head -c 2 "$r" 2>/dev/null) == '#!' ]]; then
+    RUN_DIR=$(dirname "$r")
+    if [[ $r =~ ^(.*/node_modules/(@[^/]+/)?[^/]+)/ ]]; then RUN_DIR=${BASH_REMATCH[1]}; fi
+  fi
+  d=$(dirname "$T_EXEC")
+  [[ " ${INSIDE_PATH[*]} " == *" $d "* ]] || INSIDE_PATH=("$d" "${INSIDE_PATH[@]}")
+fi
 REAL=""
 if [[ -n $T_EXECNEWEST ]] && n=$(newest_of "$T_EXECNEWEST"); then
   REAL=$(readlink -f -- "$n")
@@ -243,6 +269,11 @@ for d in "${refuse[@]}"; do
 done
 START="$PROJECT"
 case "$PWD/" in "$PROJECT"/*) START="$PWD" ;; esac   # stay in a subdir if we are in one
+# run = a script in your home: its folder, read-only (not your whole home;
+# nothing to add if the project already holds it)
+if [[ -n $RUN_DIR && $RUN_DIR != "$(readlink -f -- "$HOME")" ]]; then
+  case "$RUN_DIR/" in "$PROJECT"/*) ;; *) T_RO+=("$RUN_DIR") ;; esac
+fi
 
 # --- never let a writable path expose the sandbox's own files ---------------
 # (otherwise the tool could rewrite its rules, wrappers or your shell rc)
@@ -434,7 +465,8 @@ done
 
 # the program itself (read-only), also under the name it was configured with
 add --ro-bind "$REAL" "$REAL"
-if [[ $T_EXEC != "$REAL" ]]; then put_prog bind "$REAL" "$T_EXEC"; fi
+# (run =: a symlink, as on the host: npm-style scripts find their modules through it)
+if [[ $T_EXEC != "$REAL" ]]; then put_prog "$( (( ${#T_RUN[@]} )) && echo link || echo bind)" "$REAL" "$T_EXEC"; fi
 # renamed tool: inside, the ORIGINAL path is the real program again (the
 # wrapper only exists outside), so the tool can still call itself by name
 if [[ -n $T_WRAPPED ]]; then put_prog bind "$REAL" "$T_WRAPPED"; fi
@@ -668,6 +700,8 @@ if [[ $NODE_MODE == 1 ]]; then
   CMD=(/bin/sh -c 'exec 3>"$0/rc" >"$0/out" 2>"$0/err"
        "$@"; r=$?; exec </dev/null >/dev/null 2>&1; echo $r >&3; exec 3>&-
        while set -- /proc/[0-9]*; [ $# -gt 2 ]; do sleep 2; done' "$P_INSIDE_IO" "$REAL" "$@")
+elif (( ${#T_RUN[@]} )); then
+  CMD=("$T_EXEC" "${T_RUN[@]:1}" "${T_ARGS[@]}" "$@")   # by the name it was found under
 else
   CMD=("$REAL" "${T_ARGS[@]}" "$@")
 fi

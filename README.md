@@ -128,6 +128,7 @@ claude                   # sandboxed
 |---|---|
 | `ai-sandbox <tool> [args…]` | Start a tool from your `tools.conf` sandboxed. The wrappers call this (as `ai-sandbox run <tool>`, same thing). |
 | `ai-sandbox shell` | Built-in test profile: bash with only the common rules. |
+| `ai-sandbox <tool> [args…]` for a `run =` tool | A tool that is **not installed** (a source checkout, `npx …`, a test) has no wrapper: this is the only way it starts. See [Tools that are not installed](#tools-that-are-not-installed-run). |
 
 That is its only job. Everything else is in `ai-sandbox-admin`.
 
@@ -145,10 +146,10 @@ That is its only job. Everything else is in `ai-sandbox-admin`.
 | `uninstall` | root → system install; user → user install | Remove the programs. A user uninstall also runs `remove --all` and asks before deleting `~/.config/ai-sandbox`. Before a root uninstall, users should run `remove --all`. |
 | `add [name]` | you | Interactive add (see below). |
 | `remove <name>` | you | Put the real program back (and remove a dpkg diversion), then delete the tool's section. Logged, so `ai-sandbox-undo last` brings it back. Its data is kept. |
-| `update [name]` | you | Change a tool you already added from a menu, without editing `tools.conf`: project, type, add/remove `rw` / `ro` / `rw-file` paths (secrets are refused), args, `env-pass`, aisup, `runs`, network, microphone, speaker, its own `policy` / `secrets` file. Shows the diff, checks it like `add` does, and asks before saving. Logged: `ai-sandbox-undo last` reverses it. The programs (`exec`/`wrapped`) are changed with `remove` + `add`. |
+| `update [name]` | you | Change a tool you already added from a menu, without editing `tools.conf`: project, type, add/remove `rw` / `ro` / `rw-file` paths (secrets are refused), args, `env-pass`, aisup, `runs`, network, microphone, speaker, its own `policy` / `secrets` file. Shows the diff, checks it like `add` does, and asks before saving. Logged: `ai-sandbox-undo last` reverses it. The programs (`exec`/`wrapped`, or `run`) are changed with `remove` + `add`. |
 | `update secrets` | root or you | Same, for the secrets rules: add a `deny`, un-hide a built-in entry with `allow`, or remove a rule. As root it edits `/etc/ai-sandbox/secrets.conf`; as you, `~/.config/ai-sandbox/secrets.conf` (root install: `deny` only). A rule it can't parse is refused before saving. |
 | `remove --all` | you | Put every real program back. The config is kept. |
-| `list` | you | Shows every tool, what it may see (project, `rw`, `ro`, `runs`, aisup) and its status: `boxed` (sandboxed), `not-synced` (in `tools.conf`, not wrapped yet: runs unsandboxed), `replaced` (an update wrote over the wrapper), `orphan` (real program gone), `missing` (not installed), `removed` (taken out with `remove`; shows the `ai-sandbox-undo` id to bring it back). Then offers to wrap the `not-synced`/`replaced` ones (sudo for root-owned folders). Changes nothing unless you say yes. Run it after editing `tools.conf` by hand. |
+| `list` | you | Shows every tool, what it may see (project, `rw`, `ro`, `runs`, aisup) and its status: `boxed` (sandboxed), `not-synced` (in `tools.conf`, not wrapped yet: runs unsandboxed), `replaced` (an update wrote over the wrapper), `orphan` (real program gone), `missing` (not installed), `removed` (taken out with `remove`; shows the `ai-sandbox-undo` id to bring it back), `command` (a `run =` tool: not installed, nothing to wrap, start it with `ai-sandbox <tool>`). Then offers to wrap the `not-synced`/`replaced` ones (sudo for root-owned folders). Changes nothing unless you say yes. Run it after editing `tools.conf` by hand. |
 | `check` | you | Run the wall tests from the current directory (`AISUP=1` for the supervisor). |
 
 The shell hook does the re-wrap part of `list` silently at every shell start (never with sudo).
@@ -158,6 +159,7 @@ The shell hook does the re-wrap part of `list` silently at every shell start (ne
 ### What `add` asks
 
 1. **Which program.** It searches `/usr/bin`, `/usr/sbin`, `/usr/local/bin`, `/usr/games`, `/opt`, `/usr/share`, `/usr/lib`, `/snap/bin`, plus your `~/.local/bin`, `~/.local/share`, `~/Applications`, `~/bin`, and the npm/bun/cargo/deno bin dirs. You pick one or more results by number (`4`, or `4 3` / `4,3`), or type one or more paths. **The first one is the main program.** Pick several when one tool has several programs, e.g. Devin's CLI script `/usr/share/devin-desktop/bin/devin-desktop` and its app binary `/usr/share/devin-desktop/devin-desktop`: each one gets its own wrapper and all of them run in the same `[section]`. If you pick a symlink and also its target (`/usr/bin/devin-desktop` → `…/bin/devin-desktop`), only the target is wrapped: the symlink already leads to that wrapper. `.desktop` files are not listed as programs.
+   The last choices are **type a path by hand** and **not installed: a command to run**. The second one asks for a command (`pnpm dsh`, `npx -y @scope/tool`, `~/src/x/run.sh`) and writes a `run =` tool: no move, no wrapper, no program-folder step; it still asks the name, type, project, files in your home, env, aisup and `runs`. See [Tools that are not installed](#tools-that-are-not-installed-run).
 2. **Profile name** (its `[section]`), plus **type**: `cli` or `gui`. It guesses `gui` if a menu launcher matches or the app is Electron.
 3. **Project folder:** `cwd` for CLIs, `~/Workspace` for GUIs by default.
 4. **Its files in your home, rated.** First it asks for **other names** its files may use (VS Code: `code` → also `vscode`, `Code`; a hint is pre-filled for known tools). It looks directly inside `~`, `~/.config`, `~/.local/share`, `~/.local/state` and `~/.cache` and shows every match as a table, most important first:
@@ -214,7 +216,7 @@ secrets = secrets-claude.conf     # its own secrets rules, INSTEAD of secrets.co
 ```
 
 - `#` starts a comment anywhere on a line.
-- **Global defaults.** `key = value` lines above the first `[section]` of `tools.conf` apply to every tool that doesn't set that key itself. A tool's own line replaces the global one; for repeatable keys (`rw`, `ro`, …) a tool's lines replace all the global lines of that key. Any key may be global except `exec`, `wrapped`, `exec-newest` and `runs`. In a tool, **`key` alone or `key =`** clears that key for the tool (the global value is dropped); lines after it add again. **There are no defaults in the code:** `exec`, `type`, `project` and `aisup` must get a value, from the tool or a global line; `net` should (without one: `net-unset` in `paths.conf` = `host`, with a warning at every start) (a new `tools.conf` starts with `type = cli`, `project = cwd`, `aisup = no`, `net = private`; an older one needs these lines added at the top). `add` suggests the global values and leaves out a line that equals them.
+- **Global defaults.** `key = value` lines above the first `[section]` of `tools.conf` apply to every tool that doesn't set that key itself. A tool's own line replaces the global one; for repeatable keys (`rw`, `ro`, …) a tool's lines replace all the global lines of that key. Any key may be global except `exec`, `wrapped`, `exec-newest`, `run` and `runs`. In a tool, **`key` alone or `key =`** clears that key for the tool (the global value is dropped); lines after it add again. **There are no defaults in the code:** `type`, `project` and `aisup` must get a value, from the tool or a global line, and every tool needs `exec` (an installed program) or `run` (one that is not); `net` should (without one: `net-unset` in `paths.conf` = `host`, with a warning at every start) (a new `tools.conf` starts with `type = cli`, `project = cwd`, `aisup = no`, `net = private`; an older one needs these lines added at the top). `add` suggests the global values and leaves out a line that equals them.
   ```ini
   aisup = yes                 # every tool asks before unknown programs …
   env-pass = HTTPS_PROXY
@@ -235,6 +237,19 @@ secrets = secrets-claude.conf     # its own secrets rules, INSTEAD of secrets.co
   wrapped = /usr/share/devin-desktop/bin/devin-desktop
   ```
   An extra program's wrapper runs `ai-sandbox run --via <its path> <tool>`, and the launcher only accepts a `--via` path listed in that section. Inside the sandbox every `wrapped` path is its real program again, so the programs can call each other (the CLI script runs the app binary, not a second sandbox). `list`, `remove` and the shell hook handle every pair.
+- <a id="tools-that-are-not-installed-run"></a>**Tools that are not installed: `run = COMMAND [ARGS…]`**, instead of `exec` / `wrapped`. For a source checkout run with `pnpm …`, a package you only want through `npx`, or a quick test. Nothing is moved or wrapped, so the command itself (e.g. `pnpm`) keeps running normally for everything else; the tool starts **only** with `ai-sandbox <name> [more args]` (the extra args are added at the end). `list` shows it as `command`, and the shell hook leaves it alone.
+  ```ini
+  [dsh]
+  run = pnpm dsh                    # ai-sandbox dsh web  ->  pnpm dsh web, inside
+  project = ~/Workspace/ai-test/deepseek-hurm/deepseek-harness   # where it starts; read-write
+  net = private
+  open-ports = 3080                 # its web UI, opened to your browser
+  rw = ~/.cache/pnpm
+  ```
+  - **COMMAND** is a full path (`/…`, `~/…`) or a name looked up on **your** `PATH` when it starts (outside). A sandbox wrapper is refused: start that tool by its own name, or use `runs =`. Words are split on spaces; quotes and backslashes are refused.
+  - That file is visible read-only inside, at the path it was found under; for a script in your home, its folder too (an npm package: the whole `…/node_modules/<pkg>`), unless that is your home itself. Its folder goes first on `PATH` inside, so the program can call itself by name. Anything else it needs from your home (a runtime, a store, its settings) goes in `ro` / `rw`.
+  - The **project** is where it starts (or your current folder, if that is inside it) and the only place it may write besides `rw`. For a source checkout that is the checkout, so the code it runs is writable inside: build and install it there, in the box. Don't run that code outside the box afterwards.
+  - Nested: a `run =` tool has no wrapper, so another sandboxed tool can't start it by name; give that tool `runs = <name>` and the files it needs instead.
 - **`runs = B C …`**: this tool starts those sandboxed tools (an editor runs `copilot`, a CLI runs a GUI app). They run inside *this* tool's sandbox, so it also gets their `rw`, `rw-file`, `ro`, `env-set`, `env-pass`, `exec-allow`, `host-ports`, `open-ports`, `share` and `sync` (but keeps its own `net`), all through the same secret checks. If one of them is `type = gui`, a `cli` tool also gets the GUI parts (Wayland socket, GPU, `/sys` read-only, runtime dir; its `/tmp` stays fresh). With no Wayland session it warns and starts anyway, without them. An unknown name is ignored with a warning.
   ```ini
   [code]

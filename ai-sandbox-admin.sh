@@ -295,9 +295,11 @@ wrap_all() {
   for name in $(conf_tools "$TOOLS"); do
     [[ $name != "$P_TEST_PROFILE" ]] || { warn "'$name' is reserved, skipped"; continue; }
     conf_load "$TOOLS" "$name" || die "fix [$name] in $TOOLS"
+    (( ! ${#T_RUN[@]} )) || continue      # run = ...: not installed, nothing to wrap
     if [[ -z $T_WRAPPED ]]; then
       warn "[$name] has no 'wrapped =' line, so nothing starts it sandboxed."
       warn "        set  exec = <dir>/$P_REAL_PREFIX<x>  +  wrapped = <dir>/<x>  (or: remove + add)"
+      warn "        or, for a tool that is not installed:  run = <command>  (start it with: $P_NAME $name)"
       continue
     fi
     local mode=${SYNC_MODE:-ask}    # yes = already confirmed (list)
@@ -692,6 +694,77 @@ pick_home_paths() {
   done
 }
 
+# add_command QUERY "COMMAND ARGS" — the rest of `add` for a tool that is
+# not installed: no rename, no wrapper; a section with `run = COMMAND`.
+add_command() {
+  local q=$1 cmd=$2 def name type project g_type g_project g_aisup x
+  conf_global "$TOOLS" type;    g_type=$REPLY
+  conf_global "$TOOLS" project; g_project=$REPLY
+  conf_global "$TOOLS" aisup;   g_aisup=$REPLY
+  def=$(printf '%s' "$q" | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9_-]/-/g')
+  name=$(ask "Profile name (its [section] in $P_TOOLS_FILE; you start it with: $P_NAME <name>)" "$def")
+  [[ $name =~ ^[A-Za-z0-9_-]+$ && $name != "$P_TEST_PROFILE" && $name != secrets ]] \
+    || die "bad name '$name' ($P_TEST_PROFILE and secrets are reserved)"
+  if conf_tools "$TOOLS" | grep -qx -- "$name"; then die "'$name' already exists (remove it first)"; fi
+  type=$(ask "Type: cli (terminal) or gui (window)" "$g_type")
+  [[ $type == cli || $type == gui ]] || die "type must be cli or gui"
+  echo "Its project folder is where it starts and what it may write: for a source"
+  echo "checkout run with e.g. 'pnpm ...', that is the checkout."
+  project=$(ask "Folder it may write (cwd = where it is started)" "$g_project")
+  [[ -n $project ]] || die "it needs a project folder (or cwd)"
+
+  # its own config / state in your home (invisible inside unless picked)
+  local -a ro=() rw=() rwfile=() names=()
+  local more
+  echo
+  more=$(ask "Other names its files in your home may use, space-separated ('-' = none)" "$(name_aliases "$q" "$name")")
+  names=("$q"); [[ $name == "$q" ]] || names+=("$name")
+  [[ $more == - ]] || { read -ra x <<<"$more"; names+=("${x[@]}"); }
+  pick_home_paths "${names[@]}"
+
+  local envs aisup=no runs="-" others
+  envs=$(ask "Env variables to pass in, e.g. API keys ('-' = none)" "-")
+  if ask_yn "Ask before it runs unknown programs (aisup)?" "$([[ $g_aisup == yes ]] && echo y || echo n)"; then aisup=yes; fi
+  others=$(other_tools "$name")
+  if [[ -n ${others// /} ]]; then
+    echo "Your other sandboxed tools: $others"
+    while :; do
+      runs=$(ask "Tools it may run, with their files ('-' = none)" "-")
+      [[ $runs == - ]] && break
+      runs=${runs//,/ }
+      runs_ok "$runs" "$others" && break
+    done
+  fi
+
+  local section
+  section=$(
+    printf '\n[%s]\n' "$name"
+    printf '# added by %s on %s: not installed, start it with: %s %s\n' "$P_ADMIN" "$(date +%F)" "$P_NAME" "$name"
+    printf 'run = %s\n' "$cmd"
+    [[ $type == "$g_type" ]]       || printf 'type = %s\n' "$type"
+    [[ $project == "$g_project" ]] || printf 'project = %s\n' "$project"
+    for x in "${rw[@]}";     do printf 'rw = %s\n' "$x"; done
+    for x in "${rwfile[@]}"; do printf 'rw-file = %s\n' "$x"; done
+    for x in "${ro[@]}";     do printf 'ro = %s\n' "$x"; done
+    [[ $envs == - ]] || printf 'env-pass = %s\n' "$envs"
+    [[ $runs == - ]] || printf 'runs = %s\n' "$runs"
+    [[ $aisup == "$g_aisup" ]] || printf 'aisup = %s\n' "$aisup"
+  )
+  echo
+  echo "This will be added to $TOOLS:"
+  echo "$section"
+  echo
+  local tmp; tmp=$(mktemp)
+  { cat "$TOOLS"; printf '%s\n' "$section"; } > "$tmp"
+  if ! conf_load "$tmp" "$name"; then rm -f "$tmp"; die "[$name] refused (see above) — nothing saved"; fi
+  rm -f "$tmp"
+  ask_yn "Save?" y || { echo "nothing saved"; return 0; }
+  act_write "$TOOLS" keep < <(cat "$TOOLS"; printf '%s\n' "$section")
+  echo "Done. Nothing was moved or wrapped: '${cmd%% *}' itself still runs unsandboxed."
+  echo "Start it sandboxed with:  $P_NAME $name [args...]"
+  echo "Settings like net or open-ports:  $P_ADMIN update $name"
+}
+
 cmd_add() {
   need_user
   need_installed
@@ -712,18 +785,34 @@ cmd_add() {
     real=$(readlink -f "$b")
     if [[ $real != "$b" ]]; then labels+=("$b  ->  $real"); else labels+=("$b"); fi
   done
-  labels+=("type a path by hand" "cancel")
+  labels+=("type a path by hand" "not installed: a command to run (source checkout, npx ..., a test)" "cancel")
   echo
   choose_many "Which program(s) belong to the AI tool? (one or more, e.g. 1 or 1 3; main one first) " "${labels[@]}"
 
+  # run = COMMAND: nothing is moved or wrapped; `ai-sandbox NAME` starts it
+  local cmd="" exe
   for i in "${CHOICES[@]}"; do
     if   (( i <  ${#bins[@]} )); then picks+=("${bins[i]}")
     elif (( i == ${#bins[@]} )); then
       tty_read x 'Full path(s), separated by spaces: '
       read -ra x <<<"$x"; picks+=("${x[@]}")
+    elif (( i == ${#bins[@]} + 1 )); then
+      (( ${#CHOICES[@]} == 1 )) || die "a command to run goes alone, not with other programs"
+      echo "The command and its first arguments, e.g.:  pnpm dsh   npx -y @scope/tool   ~/src/x/run.sh"
+      echo "(words split on spaces, no quotes; what you type after '$P_NAME <name>' is added at the end)"
+      tty_read cmd 'Command: '
+      cmd=$(trim "$cmd")
+      [[ -n $cmd ]] || die "no command"
+      [[ $cmd != *[\'\"\\]* ]] || die "no quotes or backslashes: the words are split on spaces"
+      read -ra x <<<"$cmd"
+      exe=$(expand_home "${x[0]}")
+      if [[ $exe != /* ]]; then exe=$(type -P -- "$exe") || die "'${x[0]}' is not on your PATH (give a full path)"; fi
+      [[ -f $exe && -x $exe ]] || die "'$exe' is not an executable file"
+      ! is_wrapper "$exe" || die "'$exe' is a $P_NAME wrapper: that tool is already sandboxed"
     else echo "cancelled"; return 0
     fi
   done
+  if [[ -n $cmd ]]; then add_command "$q" "$cmd"; return; fi
 
   # check each one; two picks that are the SAME program (a symlink and its
   # target) are wrapped once: the target. Wrapping both would make the moved
@@ -940,7 +1029,8 @@ cmd_remove() {
   ' "$TOOLS")
   echo "removed [$name] from $(_show "$TOOLS") (undo: $P_UNDO last)"
   [[ -z $T_POLICY$T_SECRETS ]] || echo "Its own files are kept: ${T_POLICY:+$(_show "$T_POLICY") }${T_SECRETS:+$(_show "$T_SECRETS")}"
-  echo "Its data is untouched; '$name' now runs unsandboxed again."
+  if (( ${#T_RUN[@]} )); then echo "Its data is untouched."
+  else echo "Its data is untouched; '$name' now runs unsandboxed again."; fi
 }
 
 # -----------------------------------------------------------------------------
@@ -1067,7 +1157,7 @@ update_tool() {
          for x in "${!SEC[@]}"; do
            key=$(sec_key "${SEC[x]}")
            case $key in
-             ''|exec|wrapped|exec-newest) ;;   # the programs: change those with remove + add
+             ''|exec|wrapped|exec-newest|run) ;;   # the programs: change those with remove + add
              *) idx+=("$x"); items+=("$(trim "${SEC[x]%%#*}")") ;;
            esac
          done
