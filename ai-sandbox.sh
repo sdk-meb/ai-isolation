@@ -134,6 +134,8 @@ else
   rc=0; conf_load "$TOOLS" "$NAME" || rc=$?
   (( rc != 1 )) || die "'$NAME' is not in $(_show "$TOOLS") (add it: $P_ADMIN add $NAME)"
   (( rc == 0 )) || die "[$NAME] has config errors (above; also in $(_show "$P_USER_STATE/$P_ERROR_LOG"))"
+  # its own file (tools.d/NAME.conf) and that folder: yours, private
+  if [[ -n $T_FILE ]]; then conf_owned "$(dirname "$T_FILE")"; conf_owned "$T_FILE"; fi
 fi
 
 # a tool with several wrapped programs: run the one whose wrapper was called
@@ -282,13 +284,17 @@ PROTECT=("$CONF" "$(act_state_dir)" "$P_USER_LIB"
          "$P_USER_BIN/$P_NAME" "$P_USER_BIN/$P_ADMIN" "$P_USER_BIN/$P_UNDO" "${user_rc[@]}")
 if [[ -n $T_WRAPPED ]]; then PROTECT+=("$T_WRAPPED"); fi   # the wrapper at the original path
 # every OTHER tool's wrapper too (rw = ~/.local/bin would let this tool
-# overwrite them); a plain scan is enough here, the config is already validated
-conf_read "$TOOLS"
-while IFS= read -r w; do
-  strip "${w%%#*}"; w=$REPLY
-  [[ $w == wrapped*=* ]] || continue
-  strip "${w#*=}"; home_of "$REPLY"; PROTECT+=("$REPLY")
-done <<<"$CONF_TEXT"
+# overwrite them); a plain scan of tools.conf and every tool's file, so a
+# tool with a config error is still protected
+for f in "$TOOLS" "$(conf_tools_dir "$TOOLS")"/*.conf; do
+  [[ -f $f ]] || continue
+  conf_read "$f"
+  while IFS= read -r w; do
+    strip "${w%%#*}"; w=$REPLY
+    [[ $w == wrapped*=* ]] || continue
+    strip "${w#*=}"; home_of "$REPLY"; PROTECT+=("$REPLY")
+  done <<<"$CONF_TEXT"
+done
 exposes() {            # exposes PATH -> prints the protected path it contains
   local w=$1 p
   for p in "${PROTECT[@]}"; do
@@ -682,6 +688,37 @@ if [[ $T_TYPE == gui || $RUNS_GUI == 1 ]]; then
   add --setenv XDG_RUNTIME_DIR "$RT" --setenv WAYLAND_DISPLAY "$WAYLAND_DISPLAY"
   add --setenv XDG_SESSION_TYPE wayland
   sync_bus
+fi
+
+# show-config = yes: the tool may read its own settings, as they apply to
+# this run (globals, runs =, share/sync merged), in a file generated here and
+# mounted read-only. Never the config files themselves: no env-set values (they
+# can hold keys), no policy or secrets rules, nothing of the other tools.
+show_config() {
+  local x aisup=$T_AISUP
+  if [[ ${AISUP:-0} == 1 ]]; then aisup=yes; fi
+  printf '# %s: what this sandbox allows [%s] (generated at start, read-only)\n' "$P_NAME" "$NAME"
+  printf 'name = %s\n' "$NAME"
+  if (( ${#T_RUN[@]} )); then printf 'run = %s\n' "${T_RUN[*]}"; else printf 'exec = %s\n' "$REAL"; fi
+  printf 'type = %s\nproject = %s\nnet = %s\n' "$T_TYPE" "$PROJECT" "$T_NET"
+  if [[ $T_NET == private ]]; then
+    for x in "${T_HOSTPORTS[@]}"; do printf 'host-ports = %s\n' "$x"; done
+    for x in "${T_OPENPORTS[@]}"; do printf 'open-ports = %s\n' "$x"; done
+  fi
+  printf 'mic = %s\nspeaker = %s\naisup = %s\n' "$T_MIC" "$T_SPEAKER" "$aisup"
+  for x in "${T_RW[@]}";     do printf 'rw = %s\n' "$x"; done
+  for x in "${T_RWFILE[@]}"; do printf 'rw-file = %s\n' "$x"; done
+  for x in "${T_RO[@]}";     do if [[ -e $x ]]; then printf 'ro = %s\n' "$x"; fi; done   # skipped if missing
+  (( ! ${#T_RUNS[@]} ))  || printf 'runs = %s\n' "${T_RUNS[*]}"
+  (( ! ${#T_SHARE[@]} )) || printf 'share = %s\n' "${T_SHARE[*]}"
+  (( ! ${#T_SYNC[@]} ))  || printf 'sync = %s\n' "${T_SYNC[*]}"
+  (( ! ${#T_ENVPASS[@]} )) || printf 'env-pass = %s\n' "${T_ENVPASS[*]}"
+  for x in "${T_ENVSET[@]}"; do printf 'env-set = %s=(hidden)\n' "${x%%=*}"; done
+  for x in "${T_EXECALLOW[@]}"; do printf 'exec-allow = %s\n' "$x"; done
+}
+if [[ $T_SHOWCONF == yes ]]; then
+  exec {CFD}< <(show_config)
+  add --ro-bind-data "$CFD" "$P_INSIDE_CONFIG" --setenv AI_SANDBOX_CONFIG "$P_INSIDE_CONFIG"
 fi
 
 if [[ $NODE_MODE == 1 ]]; then

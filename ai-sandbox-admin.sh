@@ -47,7 +47,7 @@ other_tools() { conf_tools "$TOOLS" | grep -vx -e "$1" -e "$P_TEST_PROFILE" | tr
 # runs_ok "B C" OTHERS -> true if every name is one of OTHERS (else says which isn't)
 runs_ok() {
   local b ok=0
-  for b in $1; do [[ " $2 " == *" $b "* ]] || { echo "  no [$b] in $(_show "$TOOLS")"; ok=1; }; done
+  for b in $1; do [[ " $2 " == *" $b "* ]] || { echo "  no tool [$b]"; ok=1; }; done
   return $ok
 }
 
@@ -315,9 +315,21 @@ cmd_list() {
   # first use after a root install: create your config from the defaults
   if (( EUID != 0 )) && runner >/dev/null; then ensure_conf "$CONF" "$(installed_lib)"; fi
   [[ -f $TOOLS ]] || { echo "no tools yet ($TOOLS): $P_ADMIN add"; return 0; }
-  echo "Config:  $(_show "$TOOLS")   (also $P_POLICY_FILE, $P_SECRETS_CONF there)"
+  echo "Config:  $(_show "$TOOLS") (globals) + $(_show "$(conf_tools_dir "$TOOLS")")/<tool>.conf   (also $P_POLICY_FILE, $P_SECRETS_CONF there)"
   echo
   list_tools "$TOOLS"
+  # old form: tools still written as [sections] of tools.conf
+  local -a old=()
+  mapfile -t old < <(conf_old_tools "$TOOLS")
+  if (( ${#old[@]} )) && (( EUID != 0 )); then
+    echo
+    echo "${#old[@]} tool(s) still in $P_TOOLS_FILE as [sections] (old form): ${old[*]}"
+    if ask_yn "Move each to its own file in $P_TOOLS_DIR/ now? (undo: $P_UNDO last)" y; then
+      move_old_tools "${old[@]}"
+    else
+      echo "Not moved. They keep working; each start of add/list/update reminds you."
+    fi
+  fi
   # offer to fix what can be fixed (as your user, once installed)
   (( LIST_TODO )) || return 0
   if (( EUID == 0 )) || ! runner >/dev/null; then return 0; fi
@@ -327,6 +339,21 @@ cmd_list() {
   else
     echo "Nothing changed. They still run UNSANDBOXED."
   fi
+}
+
+# move_old_tools NAME... -> each [NAME] section of tools.conf becomes
+# tools.d/NAME.conf (same lines), in one logged run
+move_old_tools() {
+  local n s e f tmp
+  for n in "$@"; do
+    f=$(conf_tool_file "$TOOLS" "$n")
+    if [[ -e $f ]]; then warn "[$n] is in $P_TOOLS_FILE and in $(_show "$f"): keep one by hand"; continue; fi
+    read -r s e < <(sec_bounds "$TOOLS" "$n")
+    tmp=$(mktemp)
+    sed -n "$((s + 1)),${e}p" "$TOOLS" > "$tmp"
+    save_tool "$n" "$tmp"; rm -f "$tmp"
+    echo "moved:      [$n] -> $(_show "$f")"
+  done
 }
 
 cmd_check() {
@@ -705,7 +732,7 @@ add_command() {
   name=$(ask "Profile name (its [section] in $P_TOOLS_FILE; you start it with: $P_NAME <name>)" "$def")
   [[ $name =~ ^[A-Za-z0-9_-]+$ && $name != "$P_TEST_PROFILE" && $name != secrets ]] \
     || die "bad name '$name' ($P_TEST_PROFILE and secrets are reserved)"
-  if conf_tools "$TOOLS" | grep -qx -- "$name"; then die "'$name' already exists (remove it first)"; fi
+  if conf_has_tool "$TOOLS" "$name"; then die "'$name' already exists (remove it first)"; fi
   type=$(ask "Type: cli (terminal) or gui (window)" "$g_type")
   [[ $type == cli || $type == gui ]] || die "type must be cli or gui"
   echo "Its project folder is where it starts and what it may write: for a source"
@@ -738,7 +765,6 @@ add_command() {
 
   local section
   section=$(
-    printf '\n[%s]\n' "$name"
     printf '# added by %s on %s: not installed, start it with: %s %s\n' "$P_ADMIN" "$(date +%F)" "$P_NAME" "$name"
     printf 'run = %s\n' "$cmd"
     [[ $type == "$g_type" ]]       || printf 'type = %s\n' "$type"
@@ -751,15 +777,14 @@ add_command() {
     [[ $aisup == "$g_aisup" ]] || printf 'aisup = %s\n' "$aisup"
   )
   echo
-  echo "This will be added to $TOOLS:"
+  echo "This will be saved as $(_show "$(conf_tool_file "$TOOLS" "$name")"):"
   echo "$section"
   echo
   local tmp; tmp=$(mktemp)
-  { cat "$TOOLS"; printf '%s\n' "$section"; } > "$tmp"
-  if ! conf_load "$tmp" "$name"; then rm -f "$tmp"; die "[$name] refused (see above) — nothing saved"; fi
-  rm -f "$tmp"
-  ask_yn "Save?" y || { echo "nothing saved"; return 0; }
-  act_write "$TOOLS" keep < <(cat "$TOOLS"; printf '%s\n' "$section")
+  printf '%s\n' "$section" > "$tmp"
+  if ! conf_load "$TOOLS" "$name" "$tmp"; then rm -f "$tmp"; die "[$name] refused (see above) — nothing saved"; fi
+  ask_yn "Save?" y || { rm -f "$tmp"; echo "nothing saved"; return 0; }
+  save_tool "$name" "$tmp"; rm -f "$tmp"
   echo "Done. Nothing was moved or wrapped: '${cmd%% *}' itself still runs unsandboxed."
   echo "Start it sandboxed with:  $P_NAME $name [args...]"
   echo "Settings like net or open-ports:  $P_ADMIN update $name"
@@ -853,7 +878,7 @@ cmd_add() {
   name=$(ask "Profile name (its [section] in $P_TOOLS_FILE)" "$def")
   [[ $name =~ ^[A-Za-z0-9_-]+$ && $name != "$P_TEST_PROFILE" && $name != secrets ]] \
     || die "bad name '$name' ($P_TEST_PROFILE and secrets are reserved)"
-  if conf_tools "$TOOLS" | grep -qx -- "$name"; then die "'$name' already exists (remove it first)"; fi
+  if conf_has_tool "$TOOLS" "$name"; then die "'$name' already exists (remove it first)"; fi
 
   if (( ${#apps[@]} )) || [[ $electron == yes ]]; then guess=gui; fi
   type=$(ask "Type: cli (terminal) or gui (window)" "$guess")
@@ -958,7 +983,6 @@ cmd_add() {
   # --- 5. show, confirm, save ------------------------------------------------
   local section
   section=$(
-    printf '\n[%s]\n' "$name"
     printf '# added by %s on %s\n' "$P_ADMIN" "$(date +%F)"
     for i in "${!exes[@]}"; do
       if (( i == 1 )); then printf '# more programs of this tool (exec/wrapped pairs, in order)\n'; fi
@@ -978,24 +1002,23 @@ cmd_add() {
     [[ $aisup == "$g_aisup" ]] || printf 'aisup = %s\n' "$aisup"
   )
   echo
-  echo "This will be added to $TOOLS:"
+  echo "This will be saved as $(_show "$(conf_tool_file "$TOOLS" "$name")"):"
   echo "$section"
   echo
   # same checks as at every start; shared files only give a hint
   local tmp; tmp=$(mktemp)
-  { cat "$TOOLS"; printf '%s\n' "$section"; } > "$tmp"
-  if ! conf_load "$tmp" "$name"; then rm -f "$tmp"; die "[$name] refused (see above) — nothing saved"; fi
-  rm -f "$tmp"
-  ask_yn "Save?" y || { echo "nothing saved"; return 0; }
+  printf '%s\n' "$section" > "$tmp"
+  if ! conf_load "$TOOLS" "$name" "$tmp"; then rm -f "$tmp"; die "[$name] refused (see above) — nothing saved"; fi
+  ask_yn "Save?" y || { rm -f "$tmp"; echo "nothing saved"; return 0; }
   # a folder you can't write needs sudo for the move: ask for it BEFORE
   # saving, so a wrong password leaves nothing half done
   local need_sudo=no
   for x in "${exes[@]}"; do if [[ ! -w $(dirname "$x") ]]; then need_sudo=yes; fi; done
   if [[ $need_sudo == yes ]]; then
     echo "$P_SUDO is needed to move the program(s):"
-    sudo_first || { echo "no $P_SUDO — nothing saved, nothing moved"; return 1; }
+    sudo_first || { rm -f "$tmp"; echo "no $P_SUDO — nothing saved, nothing moved"; return 1; }
   fi
-  act_write "$TOOLS" keep < <(cat "$TOOLS"; printf '%s\n' "$section")
+  save_tool "$name" "$tmp"; rm -f "$tmp"
   for i in "${!exes[@]}"; do
     if (( i == 0 )); then wrap_original "$name" "${exes[i]}" "${pres[i]}" "$(runner)" yes
     else wrap_original "$name" "${exes[i]}" "${pres[i]}" "$(runner)" yes extra; fi
@@ -1004,11 +1027,29 @@ cmd_add() {
   local -a bad=()
   for x in "${exes[@]}"; do is_wrapper "$x" || bad+=("$x"); done
   if (( ${#bad[@]} )); then
-    warn "[$name] saved in $TOOLS, but NOT wrapped yet: ${bad[*]} still run(s) UNSANDBOXED"
+    warn "[$name] saved, but NOT wrapped yet: ${bad[*]} still run(s) UNSANDBOXED"
     warn "        finish it with:  $P_ADMIN list     (or undo: $P_ADMIN remove $name)"
     return 1
   fi
   echo "Done. ${exes[*]} now start(s) sandboxed, from anywhere."
+}
+
+# drop_section FILE NAME -> FILE without the lines from "[NAME]" up to the
+# next "[section]" (the old form of a tool in tools.conf)
+drop_section() {
+  awk -v sec="[$2]" '
+    { t = $0; sub(/#.*/, "", t); gsub(/^[ \t]+|[ \t]+$/, "", t) }
+    t ~ /^\[.*\]$/ { skip = (t == sec) }
+    !skip
+  ' "$1"
+}
+# save_tool NAME FILE -> FILE becomes tools.d/NAME.conf (600); an old [NAME]
+# section of tools.conf goes in the same run (undo brings both back)
+save_tool() {
+  local f; f=$(conf_tool_file "$TOOLS" "$1")
+  act_mkdir "$(dirname "$f")" 700
+  act_write "$f" 600 < "$2"
+  if conf_old_tools "$TOOLS" | grep -qx -- "$1"; then act_write "$TOOLS" keep < <(drop_section "$TOOLS" "$1"); fi
 }
 
 cmd_remove() {
@@ -1016,18 +1057,15 @@ cmd_remove() {
   local name=${1:-}
   if [[ $name == --all ]]; then cmd_remove_all; return; fi
   if [[ -z $name ]]; then list_tools "$TOOLS"; tty_read name 'Tool to remove: '; fi
-  conf_tools "$TOOLS" | grep -qx -- "$name" || die "'$name' is not configured"
+  conf_has_tool "$TOOLS" "$name" || die "'$name' is not configured"
   # rename mode: put the real program back first
   conf_load "$TOOLS" "$name" || true
   local i
   for i in "${!T_WRAPS[@]}"; do unwrap_original "$name" "${T_WRAPS[i]}" "${T_EXECS[i]}"; done
-  # keep every line except those from "[name]" up to the next "[section]"
-  act_write "$TOOLS" keep < <(awk -v sec="[$name]" '
-    { t = $0; gsub(/^[ \t]+|[ \t]+$/, "", t) }
-    t ~ /^\[.*\]$/ { skip = (t == sec) }
-    !skip
-  ' "$TOOLS")
-  echo "removed [$name] from $(_show "$TOOLS") (undo: $P_UNDO last)"
+  local f; f=$(conf_tool_file "$TOOLS" "$name")
+  if [[ -f $f ]]; then act_rm "$f"; else f=$TOOLS; fi
+  if conf_old_tools "$TOOLS" | grep -qx -- "$name"; then act_write "$TOOLS" keep < <(drop_section "$TOOLS" "$name"); fi
+  echo "removed [$name]: $(_show "$f") (undo: $P_UNDO last)"
   [[ -z $T_POLICY$T_SECRETS ]] || echo "Its own files are kept: ${T_POLICY:+$(_show "$T_POLICY") }${T_SECRETS:+$(_show "$T_SECRETS")}"
   if (( ${#T_RUN[@]} )); then echo "Its data is untouched."
   else echo "Its data is untouched; '$name' now runs unsandboxed again."; fi
@@ -1094,10 +1132,17 @@ g() { conf_global "$TOOLS" "$1"; echo "${REPLY:-none} (global)"; }   # g KEY -> 
 
 update_tool() {
   local name=$1 s e l x p ans key tmp
-  conf_tools "$TOOLS" | grep -qx -- "$name" || die "'$name' is not configured (add it with: $P_ADMIN add)"
-  read -r s e < <(sec_bounds "$TOOLS" "$name")
+  conf_has_tool "$TOOLS" "$name" || die "'$name' is not configured (add it with: $P_ADMIN add)"
   local -a SEC=() before=() idx=() items=()
-  mapfile -t SEC < <(sed -n "$((s + 1)),${e}p" "$TOOLS")
+  # its file (tools.d/NAME.conf); an old [section] of tools.conf is moved
+  # there when saved
+  local tfile; tfile=$(conf_tool_file "$TOOLS" "$name")
+  if [[ -f $tfile ]]; then mapfile -t SEC < "$tfile"
+  else
+    read -r s e < <(sec_bounds "$TOOLS" "$name")
+    mapfile -t SEC < <(sed -n "$((s + 1)),${e}p" "$TOOLS")
+    echo "note: [$name] is still a [section] of $P_TOOLS_FILE; saving moves it to $(_show "$tfile")"
+  fi
   before=("${SEC[@]}")
   secrets_load "$(installed_lib)"
 
@@ -1121,6 +1166,7 @@ update_tool() {
       "localhost ports                   (it may use: $(sec_all host-ports || g host-ports || echo -); opened to you: $(sec_all open-ports || g open-ports || echo -))" \
       "microphone                        (now: $(sec_all mic || { conf_global "$TOOLS" mic; echo "${REPLY:-$P_AUDIO_UNSET, not set}"; }))" \
       "speaker                           (now: $(sec_all speaker || { conf_global "$TOOLS" speaker; echo "${REPLY:-$P_AUDIO_UNSET, not set}"; }))" \
+      "its settings visible inside       (show-config, now: $(sec_all show-config || { conf_global "$TOOLS" show-config; echo "${REPLY:-no}"; }))" \
       "save" \
       "quit without saving"
     case $CHOICE_I in
@@ -1209,18 +1255,21 @@ update_tool() {
       12|13) if (( CHOICE_I == 12 )); then key=mic; else key=speaker; fi
          choose "$key: " "no" "ask (a dialog when it starts to use it)" "yes (always allowed)"
          case $CHOICE_I in 0) sec_set "$key" no ;; 1) sec_set "$key" ask ;; *) sec_set "$key" yes ;; esac ;;
-      14) if [[ "${SEC[*]}" == "${before[*]}" && ${#SEC[@]} == "${#before[@]}" ]]; then
+      14) choose "Show it its own settings, read-only, at $P_INSIDE_CONFIG (\$AI_SANDBOX_CONFIG)? " \
+           "no" "yes (a summary: env-set values, policy and secrets rules are not shown)"
+         if (( CHOICE_I == 0 )); then sec_set show-config no; else sec_set show-config yes; fi ;;
+      15) if [[ "${SEC[*]}" == "${before[*]}" && ${#SEC[@]} == "${#before[@]}" ]]; then
            echo "nothing changed"; return 0
          fi
          tmp=$(mktemp)
-         { head -n "$s" "$TOOLS"; printf '%s\n' "${SEC[@]}"; tail -n +"$((e + 1))" "$TOOLS"; } > "$tmp"
+         printf '%s\n' "${SEC[@]}" > "$tmp"
          # same check as at every start
-         if ! conf_load "$tmp" "$name"; then rm -f "$tmp"; echo "  refused (see above): change it and save again"; continue; fi
+         if ! conf_load "$TOOLS" "$name" "$tmp"; then rm -f "$tmp"; echo "  refused (see above): change it and save again"; continue; fi
          echo
-         diff -u --label "before" --label "after" "$TOOLS" "$tmp" | tail -n +3 || true
+         diff -u --label "before" --label "after" <(printf '%s\n' "${before[@]}") "$tmp" | tail -n +3 || true
          echo
-         if ! ask_yn "Save this to $(_show "$TOOLS")?" y; then rm -f "$tmp"; continue; fi
-         act_write "$TOOLS" keep < "$tmp" || { rm -f "$tmp"; die "could not write $TOOLS"; }
+         if ! ask_yn "Save this to $(_show "$tfile")?" y; then rm -f "$tmp"; continue; fi
+         save_tool "$name" "$tmp" || { rm -f "$tmp"; die "could not write $tfile"; }
          rm -f "$tmp"
          echo "saved [$name] (undo: $P_UNDO last). It applies from the next start of '$name'."
          return 0 ;;

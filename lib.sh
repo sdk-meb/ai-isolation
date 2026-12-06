@@ -76,13 +76,13 @@ paths_load() {
   for key in name admin undo supervisor real-prefix wrapper-tag hook-mark tmp-suffix \
              undo-tmp-suffix test-profile test-settings dialog-title src-launcher src-admin src-undo \
              src-supervisor install-files tools-file policy-file secrets-list secrets-conf \
-             check-script hook-script completion-script log-file state-backups state-created xdg-config \
+             tools-dir check-script hook-script completion-script log-file state-backups state-created xdg-config \
              xdg-state xdg-data xdg-cache xdg-runtime system-bin system-lib system-etc \
              system-state system-rc user-bin user-lib user-rc user-conf user-state \
              runtime-dir aisup-log desktop-user bwrap dialog pasta nsenter ip dbus-proxy inside-bus shareable \
              net-unset net-dns net-resolv net-resolv-up \
              audio-guard src-audio-guard audio-title audio-log notify audio-unset audio-socket \
-             audio-ask-time audio-deny-time inside-audio inside-alsa \
+             audio-ask-time audio-deny-time inside-audio inside-alsa inside-config \
              sudo cc cc-flags cc-libs seccomp-header inside-marker inside-io inside-path \
              inside-shell host-ro host-links host-ro-try home-ro-try pass-env gui-dev-try \
              gui-ro refuse-project error-title error-log search-dirs desktop-dirs home-scan aliases check-dns-host; do
@@ -152,13 +152,47 @@ conf_global() {
   REPLY=$v
 }
 
-# conf_tools FILE  ->  every [section] name, one per line
+# One file per tool: <config>/<tools-dir>/NAME.conf, plain `key = value`
+# lines (no [header]: the file name is the tool's name). tools.conf holds the
+# global lines; a [NAME] section in tools.conf is the OLD form, still read
+# (with a warning) until `ai-sandbox-admin list` moves it.
+# conf_tools_dir FILE -> the tools folder next to FILE (tools.conf)
+conf_tools_dir() { printf '%s/%s' "$(dirname -- "$1")" "$P_TOOLS_DIR"; }
+# conf_tool_file FILE NAME -> the file of tool NAME
+conf_tool_file() { printf '%s/%s.conf' "$(conf_tools_dir "$1")" "$2"; }
+
+# conf_tools FILE  ->  every tool, one per line: the files in the tools
+# folder (sorted), then the [section]s of FILE (old form). A file whose name
+# is not a valid tool name is skipped (list_tools says so).
 conf_tools() {
-  local line
+  local line f n
+  local -A seen=()
+  for f in "$(conf_tools_dir "$1")"/*.conf; do
+    [[ -f $f ]] || continue
+    n=$(basename -- "$f" .conf)
+    [[ $n =~ ^[A-Za-z0-9_-]+$ ]] || continue
+    seen[$n]=1; printf '%s\n' "$n"
+  done
   conf_read "$1"
   while IFS= read -r line; do
     strip "$line"
-    if [[ $REPLY =~ ^\[([A-Za-z0-9_-]*)\]$ ]]; then printf '%s\n' "${BASH_REMATCH[1]}"; fi
+    if [[ $REPLY =~ ^\[([A-Za-z0-9_-]*)\]$ && -z ${seen[${BASH_REMATCH[1]}]:-} ]]; then
+      seen[${BASH_REMATCH[1]}]=1; printf '%s\n' "${BASH_REMATCH[1]}"
+    fi
+  done <<<"$CONF_TEXT"
+}
+
+# conf_has_tool FILE NAME -> NAME is one of conf_tools (no pipe into grep -q:
+# with pipefail, conf_tools dies of SIGPIPE when grep stops early)
+conf_has_tool() { [[ $'\n'$(conf_tools "$1")$'\n' == *$'\n'"$2"$'\n'* ]]; }
+
+# conf_old_tools FILE -> the tools still written as a [section] of FILE
+conf_old_tools() {
+  local line
+  conf_read "$1"
+  while IFS= read -r line; do
+    strip "${line%%#*}"
+    if [[ $REPLY =~ ^\[([A-Za-z0-9_-]+)\]$ ]]; then printf '%s\n' "${BASH_REMATCH[1]}"; fi
   done <<<"$CONF_TEXT"
 }
 
@@ -183,9 +217,9 @@ err_log() {
 
 # Keys a tool may set, and which of them may also be GLOBAL (a default for
 # every tool, written above the first [section]; a tool's own line wins).
-CONF_KEYS=" exec wrapped exec-newest run type project aisup mic speaker net host-ports open-ports args env-set env-pass exec-allow ro rw rw-file share sync runs policy secrets "
-CONF_GLOBAL=" type project aisup mic speaker net host-ports open-ports args env-set env-pass exec-allow ro rw rw-file share sync policy secrets "
-CONF_ONCE=" exec-newest run type project aisup mic speaker net policy secrets "     # at most one line each
+CONF_KEYS=" exec wrapped exec-newest run type project aisup mic speaker net host-ports open-ports args env-set env-pass exec-allow ro rw rw-file share sync runs policy secrets show-config "
+CONF_GLOBAL=" type project aisup mic speaker net host-ports open-ports args env-set env-pass exec-allow ro rw rw-file share sync policy secrets show-config "
+CONF_ONCE=" exec-newest run type project aisup mic speaker net policy secrets show-config "     # at most one line each
 CONF_NEEDED=" type project aisup "   # must end up with a value (tool or global)
 # ... and every tool needs exactly one of: exec (an installed program, wrapped)
 # or run (a command that is not installed: started only by `ai-sandbox NAME`)
@@ -224,6 +258,7 @@ conf_set() {
     rw-file)     T_RWFILE+=("$v") ;;
     type)  [[ $v == cli || $v == gui ]] || { REPLY="must be cli or gui"; return 1; }; T_TYPE=$v ;;
     aisup) [[ $v == yes || $v == no ]]  || { REPLY="must be yes or no"; return 1; };  T_AISUP=$v ;;
+    show-config) [[ $v == yes || $v == no ]] || { REPLY="must be yes or no"; return 1; }; T_SHOWCONF=$v ;;
     net)   [[ $v == private || $v == host || $v == none ]] || { REPLY="must be private, host or none"; return 1; }; T_NET=$v ;;
     mic|speaker)
            [[ $v == no || $v == ask || $v == yes ]] || { REPLY="must be no, ask or yes"; return 1; }
@@ -299,8 +334,14 @@ share_parts() {
 # in a tool, it drops the global value; lines after it add again.
 # Every line is checked; errors go through conf_err.
 #   returns 0 = found, 1 = no such section, 2 = error
+#   conf_load FILE NAME [TOOLFILE]: TOOLFILE = read the tool's lines from
+#   there instead (add/update check a candidate file before saving it); an
+#   old [NAME] section of FILE is then ignored. Sets T_FILE = the tool's file
+#   (empty for the old form).
+declare -gA _CONF_OLD_SEEN=()
 conf_load() {
-  local file=$1 want=$2 raw line key val section="" found=1 cur=${1##*/} where="" n=0 k loc
+  local file=$1 want=$2 tfile=${3:-} raw line key val section="" found=1 cur=${1##*/} where="" n=0 k loc
+  local skip_old=0
   local -A glob=() mine=() cleared=()    # key -> "LOC<US>VALUE" lines; where it was cleared
   local CONF_SECS=" " US=$'\x1f'
 
@@ -308,8 +349,12 @@ conf_load() {
   # exec/wrapped may repeat (several programs of one tool), paired in order:
   # T_EXECS[i] is the real program behind the wrapper at T_WRAPS[i].
   # T_EXEC/T_WRAPPED = the first pair (the main program).
-  T_RUN=() T_EXEC="" T_TYPE="" T_PROJECT="" T_AISUP="" T_MIC="" T_SPEAKER="" T_NET="" T_WRAPPED="" T_EXECNEWEST="" T_POLICY="" T_SECRETS=""
+  T_SHOWCONF="" T_FILE="" T_RUN=() T_EXEC="" T_TYPE="" T_PROJECT="" T_AISUP="" T_MIC="" T_SPEAKER="" T_NET="" T_WRAPPED="" T_EXECNEWEST="" T_POLICY="" T_SECRETS=""
   T_HOSTPORTS=() T_OPENPORTS=() T_EXECS=() T_WRAPS=() T_RUNS=() T_ARGS=() T_RO=() T_RW=() T_RWFILE=() T_ENVSET=() T_ENVPASS=() T_EXECALLOW=() T_SHARE=() T_SYNC=()
+
+  if [[ -n $tfile ]]; then skip_old=1; else tfile=$(conf_tool_file "$file" "$want"); fi
+  [[ -f $tfile ]] || tfile=""
+  local t; for t in $(conf_tools "$file"); do CONF_SECS+="$t "; done
 
   conf_read "$file"
   while IFS= read -r raw; do
@@ -320,7 +365,8 @@ conf_load() {
     if [[ $line == "["* ]]; then                   # [section]
       [[ $line =~ ^\[([A-Za-z0-9_-]+)\]$ ]] \
         || { conf_err "$cur:$n: bad section name '$line' (letters, digits, _ and - only)"; return 2; }
-      section=${BASH_REMATCH[1]}; CONF_SECS+="$section "
+      section=${BASH_REMATCH[1]}
+      if (( skip_old )) && [[ $section == "$want" ]]; then section="-"; continue; fi
       if [[ $section == "$want" ]]; then
         if (( found == 0 )); then conf_err "$cur:$n: [$want] is defined twice (first in $where)"; return 2; fi
         found=0 where=$cur:$n
@@ -341,6 +387,31 @@ conf_load() {
       if [[ -z $val ]]; then mine[$key]="" cleared[$key]=$cur:$n; else mine[$key]+="$cur:$n$US$val"$'\n'; fi
     fi
   done <<<"$CONF_TEXT"
+
+  # the tool's own file: its lines, as if they were its [section]
+  if [[ -n $tfile ]]; then
+    if (( found == 0 )); then
+      conf_err "$where: [$want] is also $(_show "$tfile") — keep one (ai-sandbox-admin list moves the old [section])"; return 2
+    fi
+    cur=${tfile##*/} n=0 found=0 where=${tfile##*/}
+    T_FILE=$tfile
+    conf_read "$tfile"
+    while IFS= read -r raw; do
+      n=$((n + 1))
+      strip "${raw%%#*}"; line=$REPLY
+      [[ -n $line ]] || continue
+      [[ $line != "["* ]] || { conf_err "$cur:$n: no [sections] in a tool's file: it is [$want] by its name"; return 2; }
+      if [[ $line == *=* ]]; then
+        strip "${line%%=*}"; key=$REPLY
+        strip "${line#*=}"; val=$REPLY
+      else key=$line val=""; fi
+      [[ $CONF_KEYS == *" $key "* ]] || { conf_err "$cur:$n: unknown key '$key' (see the top of $P_TOOLS_FILE)"; return 2; }
+      if [[ -z $val ]]; then mine[$key]="" cleared[$key]=$cur:$n; else mine[$key]+="$cur:$n$US$val"$'\n'; fi
+    done <<<"$CONF_TEXT"
+  elif (( found == 0 )) && [[ ${CONF_HINTS:-1} != 0 && -z ${_CONF_OLD_SEEN[$want]:-} ]]; then
+    _CONF_OLD_SEEN[$want]=1
+    warn "[$want] is still a [section] of $P_TOOLS_FILE (old form): '$P_ADMIN list' moves it to $P_TOOLS_DIR/$want.conf"
+  fi
   (( found == 0 )) || return 1
 
   for k in "${!glob[@]}"; do [[ -n ${mine[$k]+x} ]] || mine[$k]=${glob[$k]}; done
@@ -350,7 +421,7 @@ conf_load() {
       conf_err "${cleared[$k]} [$want]: '$k' is cleared, but it needs a value"
     else
       if [[ $CONF_GLOBAL == *" $k "* ]]; then
-        conf_err "$where [$want]: '$k' has no value: set it in [$want] or as a global line above the first [section]"
+        conf_err "$where [$want]: '$k' has no value: set it for the tool or as a global line in $P_TOOLS_FILE"
       else conf_err "$where [$want]: '$k' has no value: set it in [$want]"; fi
     fi
     return 2
@@ -527,7 +598,21 @@ touches_secret() {     # touches_secret PATH -> prints the secret it would expos
 # conf_data_paths FILE  ->  "section<TAB>path" for every rw, rw-file and ro
 # line: the data dirs each tool owns
 conf_data_paths() {
-  local line section=""
+  local line section="" f n
+  for f in "$(conf_tools_dir "$1")"/*.conf; do
+    [[ -f $f ]] || continue
+    n=$(basename -- "$f" .conf)
+    [[ $n =~ ^[A-Za-z0-9_-]+$ ]] || continue
+    conf_read "$f"
+    while IFS= read -r line; do
+      strip "${line%%#*}"; line=$REPLY
+      [[ $line == *=* ]] || continue
+      strip "${line%%=*}"
+      case $REPLY in
+        rw|rw-file|ro) strip "${line#*=}"; home_of "$REPLY"; printf '%s\t%s\n' "$n" "$REPLY" ;;
+      esac
+    done <<<"$CONF_TEXT"
+  done
   conf_read "$1"
   while IFS= read -r line; do
     strip "${line%%#*}"; line=$REPLY
@@ -595,6 +680,7 @@ is_wrapper() {
 ensure_conf() {
   local conf=$1 defs=$2 f
   act_mkdir "$conf" 700
+  act_mkdir "$conf/$P_TOOLS_DIR" 700
   for f in "$P_TOOLS_FILE" "$P_POLICY_FILE"; do
     if [[ ! -f $conf/$f ]]; then
       [[ -f $defs/$f ]] || die "default $f not found in $defs"
@@ -654,13 +740,18 @@ _show() { if [[ $1 == "$HOME"/* ]]; then printf '~/%s' "${1#"$HOME"/}"; else til
 # list_tools FILE  ->  every tool with its status and what it may see;
 #   sets LIST_TODO = number of tools that `sync` can fix (not-synced/replaced)
 list_tools() {
-  local n st w more r name run pad="                                    "
+  local n st w more r name run f pad="                                    "
   local -A seen=() used=()
   LIST_TODO=0
+  for f in "$(conf_tools_dir "$1")"/*.conf; do
+    [[ -f $f && ! $(basename -- "$f" .conf) =~ ^[A-Za-z0-9_-]+$ ]] || continue
+    warn "skipped $(_show "$f"): a tool's file is NAME.conf (letters, digits, _ and - only)"
+  done
   printf '  %-12s %-4s %-11s %s\n' TOOL TYPE STATUS PROGRAM
   for n in $(conf_tools "$1"); do
     seen[$n]=1
-    conf_load "$1" "$n" || { printf '  %-12s %-4s %-11s %s\n' "$n" - broken "fix [$n] in $(_show "$1")"; used[broken]=1; continue; }
+    conf_load "$1" "$n" || { f=$(conf_tool_file "$1" "$n"); [[ -f $f ]] || f=$1
+                           printf '  %-12s %-4s %-11s %s\n' "$n" - broken "fix it in $(_show "$f")"; used[broken]=1; continue; }
     st=$(tool_status); used[$st]=1
     [[ $st != not-synced && $st != replaced ]] || LIST_TODO=$((LIST_TODO + 1))
     w=${T_WRAPPED:-${T_EXEC:-?}}

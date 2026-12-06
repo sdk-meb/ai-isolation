@@ -5,7 +5,7 @@ A sandbox for AI coding tools on Debian/Wayland. It covers CLIs and desktop apps
 - **Root setup is preferred, not required.**
   - As root (`su -`): programs go to `/usr/local`, root-owned, so nothing running as you can modify them.
   - As a normal user: programs go to `~/.local`. This works, with a warning.
-- **The config lives in your home.** `~/.config/ai-sandbox/tools.conf` lists *your* sandboxed tools. It's created from the defaults on first use, private (`600`), and **never visible inside the sandbox**.
+- **The config lives in your home.** Each of *your* sandboxed tools has its own file, `~/.config/ai-sandbox/tools.d/<tool>.conf`; `~/.config/ai-sandbox/tools.conf` holds the global defaults. Created from the defaults on first use, private (`600`, folder `700`), and **never visible inside the sandbox** (a tool with `show-config = yes` gets a generated, read-only summary of its own settings instead).
 - **Interactive add.** `ai-sandbox-admin add <name>` searches the system and your home for the tool by name and asks a few questions.
 - **Nothing changes for you.** The real program is moved aside (`claude` → `.ai-real-claude`) and a tiny wrapper takes its place. Typing `claude`, clicking Cursor in the menu, an IDE or a script calling the absolute path: every caller gets the sandbox. No extra bin folder, no PATH tricks.
 
@@ -65,7 +65,8 @@ Per user, always in your home:
 
 | Path | What |
 |---|---|
-| `~/.config/ai-sandbox/tools.conf` | **Your AI tools** and what each may see. |
+| `~/.config/ai-sandbox/tools.d/<tool>.conf` | **One of your AI tools** and what it may see. |
+| `~/.config/ai-sandbox/tools.conf` | The **global defaults** of every tool (and, old form, tools still written as `[sections]`). |
 | `~/.config/ai-sandbox/policy.conf` | Your aisup exec rules. |
 | `<dir>/<tool>` (the original path, e.g. `~/.local/bin/claude`) | The wrapper. |
 | `<dir>/.ai-real-<tool>` | The real program, moved aside. `remove` / `remove --all` put it back. |
@@ -146,10 +147,10 @@ That is its only job. Everything else is in `ai-sandbox-admin`.
 | `uninstall` | root → system install; user → user install | Remove the programs. A user uninstall also runs `remove --all` and asks before deleting `~/.config/ai-sandbox`. Before a root uninstall, users should run `remove --all`. |
 | `add [name]` | you | Interactive add (see below). |
 | `remove <name>` | you | Put the real program back (and remove a dpkg diversion), then delete the tool's section. Logged, so `ai-sandbox-undo last` brings it back. Its data is kept. |
-| `update [name]` | you | Change a tool you already added from a menu, without editing `tools.conf`: project, type, add/remove `rw` / `ro` / `rw-file` paths (secrets are refused), args, `env-pass`, aisup, `runs`, network, microphone, speaker, its own `policy` / `secrets` file. Shows the diff, checks it like `add` does, and asks before saving. Logged: `ai-sandbox-undo last` reverses it. The programs (`exec`/`wrapped`, or `run`) are changed with `remove` + `add`. |
+| `update [name]` | you | Change a tool you already added from a menu, without editing its file: `show-config`, project, type, add/remove `rw` / `ro` / `rw-file` paths (secrets are refused), args, `env-pass`, aisup, `runs`, network, microphone, speaker, its own `policy` / `secrets` file. Shows the diff, checks it like `add` does, and asks before saving. Logged: `ai-sandbox-undo last` reverses it. The programs (`exec`/`wrapped`, or `run`) are changed with `remove` + `add`. |
 | `update secrets` | root or you | Same, for the secrets rules: add a `deny`, un-hide a built-in entry with `allow`, or remove a rule. As root it edits `/etc/ai-sandbox/secrets.conf`; as you, `~/.config/ai-sandbox/secrets.conf` (root install: `deny` only). A rule it can't parse is refused before saving. |
 | `remove --all` | you | Put every real program back. The config is kept. |
-| `list` | you | Shows every tool, what it may see (project, `rw`, `ro`, `runs`, aisup) and its status: `boxed` (sandboxed), `not-synced` (in `tools.conf`, not wrapped yet: runs unsandboxed), `replaced` (an update wrote over the wrapper), `orphan` (real program gone), `missing` (not installed), `removed` (taken out with `remove`; shows the `ai-sandbox-undo` id to bring it back), `command` (a `run =` tool: not installed, nothing to wrap, start it with `ai-sandbox <tool>`). Then offers to wrap the `not-synced`/`replaced` ones (sudo for root-owned folders). Changes nothing unless you say yes. Run it after editing `tools.conf` by hand. |
+| `list` | you | Shows every tool (a file in `tools.d/` that isn't `NAME.conf` with letters, digits, `_` and `-` is skipped with a warning), what it may see (project, `rw`, `ro`, `runs`, aisup) and its status: `boxed` (sandboxed), `not-synced` (in `tools.conf`, not wrapped yet: runs unsandboxed), `replaced` (an update wrote over the wrapper), `orphan` (real program gone), `missing` (not installed), `removed` (taken out with `remove`; shows the `ai-sandbox-undo` id to bring it back), `command` (a `run =` tool: not installed, nothing to wrap, start it with `ai-sandbox <tool>`). Then offers to wrap the `not-synced`/`replaced` ones (sudo for root-owned folders). Changes nothing unless you say yes. Run it after editing the config by hand. If some tools are still `[sections]` of `tools.conf` (old form), it offers to move each one to `tools.d/<tool>.conf`, in one logged run (`ai-sandbox-undo last` puts them back). |
 | `check` | you | Run the wall tests from the current directory (`AISUP=1` for the supervisor). |
 
 The shell hook does the re-wrap part of `list` silently at every shell start (never with sudo).
@@ -182,14 +183,27 @@ The shell hook does the re-wrap part of `list` silently at every shell start (ne
 5b. **Program folder (home installs only).** If the program lives in your home, it offers read-only access to its folder. For an npm package it offers the whole package folder (`…/node_modules/<pkg>`). If the program is a symlink into a `versions/` folder (Claude Code style: `~/.local/bin/claude` → `~/.local/share/claude/versions/<ver>`), or sits in one, it also adds `exec-newest = <that folder>/*`.
 6. **Extra arguments, environment variables, and the tools it runs.** `Tools it may run, with their files` lists your other tools; the names you give become `runs =`. Menu launchers need nothing: they start the original path, which is now the wrapper. For Electron apps the suggested arguments are `--ozone-platform=wayland --password-store=basic`.
 7. **aisup:** yes or no. For a GUI app outside your home, `exec-allow = <app dir>/*` is added automatically.
-8. **Save.** It shows the new `[section]` and runs the same checks as the launcher (files shared with another tool only print a hint). If you confirm, it appends the section to your `tools.conf` and does the move(s).
+8. **Save.** It shows the new `[section]` and runs the same checks as the launcher (files shared with another tool only print a hint). If you confirm, it writes it as `~/.config/ai-sandbox/tools.d/<name>.conf` and does the move(s).
 
 ---
 
-## `tools.conf`
+## `tools.conf` and `tools.d/`
+
+```
+~/.config/ai-sandbox/
+  tools.conf            the global defaults (key = value lines, see below)
+  tools.d/claude.conf   one tool per file: its name is the file name (the wrapper runs `ai-sandbox run claude`)
+  tools.d/dsh.conf
+  policy.conf  secrets.conf
+```
+- **A tool's file** holds that tool's `key = value` lines, with **no `[header]`** (a `[section]` line in it is an error). The name is the file name: letters, digits, `_` and `-`, ending in `.conf`; other files are skipped (`list` warns). The folder is `700` and each file `600`, yours: the launcher refuses to start a tool whose file or folder is group/world-writable or not yours. Errors name the file: `config error: claude.conf:3: …`.
+- **Old form:** a `[claude]` section in `tools.conf` still works, with a warning in `add` / `list` / `update`. `list` offers to move every old section to its own file; `update <tool>` moves that one when it saves. A tool in both places is an error until you keep one.
+- **`show-config = yes`** (per tool or global; default no): the tool may read **its own settings** inside, at `/run/.ai-sandbox/config` (`paths.conf`: `inside-config`; also in `$AI_SANDBOX_CONFIG`). The launcher **generates** that file at each start, read-only: what applies to this run, after globals, `runs =` and `share`/`sync` are merged: the program (`run` or `exec`), type, the real project folder, net and ports, mic, speaker, aisup, every `rw` / `rw-file` / `ro` that is mounted, `runs`, `share`, `sync`, `env-pass` names, `env-set` **names only** (`NAME=(hidden)`: values can be keys) and `exec-allow`. Never in it: the config files themselves, `policy.conf` / `secrets` rules, or other tools' settings. Use it so an agent knows what it may touch without guessing.
+
+The keys of a tool (here as the file `tools.d/claude.conf`; in the old form the same lines follow `[claude]` in `tools.conf`):
 
 ```ini
-[claude]                          # profile name: the wrapper runs `ai-sandbox run claude`
+# tools.d/claude.conf
 wrapped = ~/.local/bin/claude     # ORIGINAL path → becomes the wrapper
 exec = ~/.local/bin/.ai-real-claude   # where the real program is moved (absolute or ~/…)
 type = cli                        # cli | gui
@@ -213,10 +227,11 @@ open-ports = 3000                 # private: its ports you can open on localhost
 runs = copilot                    # other sandboxed tools it starts (see below)
 policy = policy-claude.conf       # its own exec rules, INSTEAD of policy.conf   (optional)
 secrets = secrets-claude.conf     # its own secrets rules, INSTEAD of secrets.conf (optional)
+show-config = no                  # yes = it may read its own settings, generated (see above)
 ```
 
 - `#` starts a comment anywhere on a line.
-- **Global defaults.** `key = value` lines above the first `[section]` of `tools.conf` apply to every tool that doesn't set that key itself. A tool's own line replaces the global one; for repeatable keys (`rw`, `ro`, …) a tool's lines replace all the global lines of that key. Any key may be global except `exec`, `wrapped`, `exec-newest`, `run` and `runs`. In a tool, **`key` alone or `key =`** clears that key for the tool (the global value is dropped); lines after it add again. **There are no defaults in the code:** `type`, `project` and `aisup` must get a value, from the tool or a global line, and every tool needs `exec` (an installed program) or `run` (one that is not); `net` should (without one: `net-unset` in `paths.conf` = `host`, with a warning at every start) (a new `tools.conf` starts with `type = cli`, `project = cwd`, `aisup = no`, `net = private`; an older one needs these lines added at the top). `add` suggests the global values and leaves out a line that equals them.
+- **Global defaults.** `key = value` lines in `tools.conf` (above its first `[section]`, if it still has old-form ones) apply to every tool that doesn't set that key itself. A tool's own line replaces the global one; for repeatable keys (`rw`, `ro`, …) a tool's lines replace all the global lines of that key. Any key may be global except `exec`, `wrapped`, `exec-newest`, `run` and `runs`. In a tool, **`key` alone or `key =`** clears that key for the tool (the global value is dropped); lines after it add again. **There are no defaults in the code:** `type`, `project` and `aisup` must get a value, from the tool or a global line, and every tool needs `exec` (an installed program) or `run` (one that is not); `net` should (without one: `net-unset` in `paths.conf` = `host`, with a warning at every start) (a new `tools.conf` starts with `type = cli`, `project = cwd`, `aisup = no`, `net = private`; an older one needs these lines added at the top). `add` suggests the global values and leaves out a line that equals them.
   ```ini
   aisup = yes                 # every tool asks before unknown programs …
   env-pass = HTTPS_PROXY

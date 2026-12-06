@@ -67,7 +67,7 @@ td:first-child { font-family: var(--mono); font-weight: 500; white-space: nowrap
 <main>
   <header>
     <h1>ai-sandbox command map</h1>
-    <p>What each <code>ai-sandbox-admin</code> command does to a tool, using Claude Code at <code>~/.local/bin/claude</code> as the example. There is no separate <code>edit</code> command: you edit <code>tools.conf</code> by hand, then run <code>list</code>.</p>
+    <p>What each <code>ai-sandbox-admin</code> command does to a tool, using Claude Code at <code>~/.local/bin/claude</code> as the example. There is no separate <code>edit</code> command: you edit <code>tools.d/claude.conf</code> by hand, then run <code>list</code>.</p>
   </header>
 
   <section class="panel">
@@ -103,12 +103,12 @@ td:first-child { font-family: var(--mono); font-weight: 500; white-space: nowrap
       <rect class="n-plain" x="40" y="330" width="220" height="80" rx="6"/>
       <text class="t-title" x="56" y="356">Unsandboxed</text>
       <text class="t-sub" x="56" y="376">claude = real program</text>
-      <text class="t-sub" x="56" y="394">not in tools.conf</text>
+      <text class="t-sub" x="56" y="394">no tools.d/claude.conf</text>
 
       <!-- B: configured, not wrapped -->
       <rect class="n-plain" x="370" y="170" width="220" height="80" rx="6"/>
       <text class="t-title" x="386" y="196">Configured, not wrapped</text>
-      <text class="t-sub" x="386" y="216">[claude] in tools.conf</text>
+      <text class="t-sub" x="386" y="216">tools.d/claude.conf</text>
       <text class="t-sub" x="386" y="234">claude = real program</text>
 
       <!-- C: sandboxed -->
@@ -133,7 +133,7 @@ td:first-child { font-family: var(--mono); font-weight: 500; white-space: nowrap
 
       <!-- A <-> B -->
       <line class="e" x1="190" y1="330" x2="367" y2="217" marker-end="url(#a)"/>
-      <text class="t-note" x="276" y="262" text-anchor="end">edit tools.conf</text>
+      <text class="t-note" x="276" y="262" text-anchor="end">edit tools.d/claude.conf</text>
       <text class="t-note" x="276" y="278" text-anchor="end">by hand</text>
       <line class="e" x1="385" y1="250" x2="233" y2="328" marker-end="url(#a)"/>
       <text class="t-cmd" x="296" y="316">remove</text>
@@ -167,14 +167,14 @@ td:first-child { font-family: var(--mono); font-weight: 500; white-space: nowrap
     <h2>What each command touches</h2>
     <div class="scroll">
     <table>
-      <thead><tr><th>Command</th><th>tools.conf</th><th>Program path</th><th>Shell rc files</th><th>Notes</th></tr></thead>
+      <thead><tr><th>Command</th><th>tools.d/&lt;tool&gt;.conf</th><th>Program path</th><th>Shell rc files</th><th>Notes</th></tr></thead>
       <tbody>
         <tr><td>install</td><td><span class="pill p-w">creates</span> if missing</td><td class="dash">—</td><td><span class="pill p-w">adds hook</span></td><td>Copies programs to <code>~/.local</code> (user) or <code>/usr/local</code> (root), then wraps your tools (like <code>list</code>) for a user install.</td></tr>
         <tr><td>uninstall</td><td><span class="pill p-r">asks</span> delete or keep</td><td><span class="pill p-x">restores</span> every tool</td><td><span class="pill p-x">removes hook</span></td><td>As root it only cleans <code>/etc/zsh/zshrc</code> and <code>/etc/bash.bashrc</code>.</td></tr>
-        <tr><td>add [name]</td><td><span class="pill p-w">appends</span> [section]</td><td><span class="pill p-w">wraps</span></td><td class="dash">—</td><td>Interactive: picks programs, home folders it may see, args, env, aisup.</td></tr>
-        <tr><td>remove &lt;name&gt;</td><td><span class="pill p-x">deletes</span> [section]</td><td><span class="pill p-x">restores</span></td><td class="dash">—</td><td>The tool's own data (<code>~/.claude</code>…) is kept.</td></tr>
+        <tr><td>add [name]</td><td><span class="pill p-w">creates</span> the file</td><td><span class="pill p-w">wraps</span></td><td class="dash">—</td><td>Interactive: picks programs, home folders it may see, args, env, aisup.</td></tr>
+        <tr><td>remove &lt;name&gt;</td><td><span class="pill p-x">deletes</span> the file</td><td><span class="pill p-x">restores</span></td><td class="dash">—</td><td>The tool's own data (<code>~/.claude</code>…) is kept.</td></tr>
         <tr><td>remove --all</td><td><span class="pill p-r">kept</span></td><td><span class="pill p-x">restores</span> all</td><td class="dash">—</td><td>Run <code>list</code> later to wrap everything again.</td></tr>
-        <tr><td>list</td><td><span class="pill p-r">reads</span></td><td><span class="pill p-w">wraps</span> / re-wraps all listed</td><td class="dash">—</td><td>Asks before a first rename, then shows each tool's status. Use after editing <code>tools.conf</code>. The shell hook does the re-wrap part quietly at every new shell.</td></tr>
+        <tr><td>list</td><td><span class="pill p-r">reads</span></td><td><span class="pill p-w">wraps</span> / re-wraps all listed</td><td class="dash">—</td><td>Asks before a first rename, then shows each tool's status. Use after editing a tool's file; moves old-form <code>[sections]</code> of <code>tools.conf</code> to <code>tools.d/</code> (asks first). The shell hook does the re-wrap part quietly at every new shell.</td></tr>
         <tr><td>check</td><td><span class="pill p-r">reads</span></td><td class="dash">—</td><td class="dash">—</td><td>Wall tests from the current directory.</td></tr>
         <tr><td>ai-sandbox-undo</td><td colspan="3"><span class="pill p-x">reverses</span> what the chosen runs changed</td><td>no argument lists, then <code>last</code> or <code>&lt;RUN&gt;</code>; <code>ai-sandbox-admin uninstall --purge</code> undoes everything and deletes the log itself.</td></tr>
       </tbody>
