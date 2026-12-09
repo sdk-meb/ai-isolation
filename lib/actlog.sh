@@ -71,6 +71,7 @@ _act_init() {
 # paths.conf it reads, into the state folder (it looks next to itself first)
 act_keep_undo() {
   local f
+  [[ -f $1 ]] || return 0                  # e.g. a dangling link: keep the copy we have
   for f in $P_LIB_FILES paths.conf; do [[ -f $2/$f ]] || return 0; done   # all or nothing: never a mixed copy
   cmp -s "$1" "$ACT_DIR/$P_UNDO" || install -m 755 "$1" "$ACT_DIR/$P_UNDO"
   for f in $P_LIB_FILES paths.conf; do cmp -s "$2/$f" "$ACT_DIR/$f" || install -m 644 "$2/$f" "$ACT_DIR/$f"; done
@@ -172,6 +173,16 @@ act_rm() {              # act_rm PATH  (file, link or whole folder; backed up fi
   b=$(_act_backup "$p") || return 1
   _act_log remove "$p" "$b"
   "${PRIV[@]}" rm -rf "$p" || return 1
+}
+
+act_link() {            # act_link TARGET LINK  -> LINK is a symlink to TARGET (logged; an old LINK is backed up)
+  local target=$1 link=$2
+  [[ -L $link && $(readlink -- "$link") == "$target" ]] && return 0
+  _act_ok "$link" "$target"
+  _act_init
+  act_rm "$link" || return 1               # an old file or link is backed up first (logged as remove)
+  _act_log link "$link" "$target"
+  "${PRIV[@]}" ln -sfn -- "$target" "$link"
 }
 
 act_mv() {              # act_mv SRC DST  (DST, if present, is removed via act_rm first)

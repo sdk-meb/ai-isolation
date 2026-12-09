@@ -58,16 +58,20 @@ declare -A R_TIME=() R_USER=() R_DESC=() R_N=() LINE=() DONE=()
 
 load() {
   [[ -f $LOG ]] || die "no action log at $LOG (nothing was changed yet?)"
-  local line
+  local line n=0
   local -a F
   while IFS= read -r line || [[ -n $line ]]; do
+    n=$((n + 1))
     [[ -n $line ]] || continue
     IFS=$'\t' read -ra F <<<"$line"
+    # a line without tab-separated fields (or a change with no number) is skipped, not fatal
+    if (( ${#F[@]} < 2 )); then echo "undo: skipping unreadable log line $n" >&2; continue; fi
     case ${F[0]} in
       RUN)  RUNS+=("${F[1]}"); R_TIME[${F[1]}]=${F[2]:-}; R_USER[${F[1]}]=${F[3]:-}
             R_DESC[${F[1]}]=${F[4]:-}; R_N[${F[1]}]=0 ;;
       UNDO) DONE[${F[1]}:${F[2]}]=1 ;;
-      *)    LINE[${F[0]}:${F[1]}]=$line
+      *)    [[ ${F[1]} =~ ^[0-9]+$ ]] || { echo "undo: skipping unreadable log line $n" >&2; continue; }
+            LINE[${F[0]}:${F[1]}]=$line
             if (( F[1] > ${R_N[${F[0]}]:-0} )); then R_N[${F[0]}]=${F[1]}; fi ;;
     esac
   done < "$LOG"
@@ -108,6 +112,7 @@ describe() {            # describe OP A B -> what undoing it will do
     undivert) echo "re-add dpkg diversion      $2  ->  $3" ;;
     hook)    echo "remove our 2 lines from    $2" ;;
     tmp)     echo "delete leftover temp file  $2" ;;
+    link)    echo "remove link                $2  (-> $3)" ;;
     note)    echo "(note, nothing to undo)    $2" ;;
     *)       echo "?? unknown action '$1'     $2" ;;
   esac
@@ -228,6 +233,11 @@ undo_one() {            # undo_one PRIV OP A B C
       if ! exists "$a"; then return 0; fi
       (( DRY )) || "${P[@]}" rm -f "$a" || { fail "rm $a"; return 1; }
       echo "  deleted:  leftover $a" ;;
+
+    link)               # was: a = symlink we made, b = its target
+      [[ -L $a ]] || { echo "  note:     $a is no longer a link, left alone"; return 0; }
+      (( DRY )) || "${P[@]}" rm -f -- "$a" || { fail "rm $a"; return 1; }
+      echo "  removed:  link $a" ;;
 
     note) echo "  note:     $a"; return 0 ;;
 

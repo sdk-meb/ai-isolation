@@ -450,7 +450,9 @@ cmd_install() {
   act_mkdir "$LIBDIR" 755
   install_script "$SRC/$P_SRC_LAUNCHER" "$BIN/$P_NAME"  LIB_DIR "$LIBDIR"
   install_script "$SRC/$P_SRC_ADMIN"    "$BIN/$P_ADMIN" LIB_DIR "$LIBDIR"
-  install_script "$SRC/$P_SRC_UNDO"     "$BIN/$P_UNDO"  LIB_DIR "$LIBDIR"
+  # one copy of the undo tool: the state folder's; the bin name is a link to it
+  if [[ -f $ACT_DIR/$P_UNDO ]]; then act_link "$ACT_DIR/$P_UNDO" "$BIN/$P_UNDO"
+  else install_script "$SRC/$P_SRC_UNDO" "$BIN/$P_UNDO" LIB_DIR "$LIBDIR"; fi
   local -a files
   read -ra files <<<"$P_INSTALL_FILES"
   for f in "${files[@]}"; do
