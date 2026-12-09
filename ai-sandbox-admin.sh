@@ -51,6 +51,52 @@ runs_ok() {
   return $ok
 }
 
+# ask_runs NAME [DEFAULT] -> REPLY = the tools NAME may run ("-" = none). Asks
+# only when there are other sandboxed tools to pick from.
+ask_runs() {
+  local others runs
+  REPLY="-"
+  others=$(other_tools "$1")
+  [[ -n ${others// /} ]] || return 0
+  echo "Your other sandboxed tools: $others"
+  while :; do
+    runs=$(ask "Tools it may run, with their files ('-' = none)" "${2:--}")
+    [[ $runs == - ]] && return 0
+    runs=${runs//,/ }
+    if runs_ok "$runs" "$others"; then REPLY=$(trim "$runs"); return 0; fi
+  done
+}
+
+# ask_new_name QUESTION DEFAULT -> REPLY = a valid name that no tool has yet
+ask_new_name() {
+  local name; name=$(ask "$1" "$2")
+  [[ $name =~ ^[A-Za-z0-9_-]+$ && $name != "$P_TEST_PROFILE" && $name != secrets ]] \
+    || die "bad name '$name' ($P_TEST_PROFILE and secrets are reserved)"
+  if conf_has_tool "$TOOLS" "$name"; then die "'$name' already exists (remove it first)"; fi
+  REPLY=$name
+}
+
+# global_defaults -> g_type g_project g_aisup: the global lines (add's suggestions)
+global_defaults() {
+  conf_global "$TOOLS" type;    g_type=$REPLY
+  conf_global "$TOOLS" project; g_project=$REPLY
+  conf_global "$TOOLS" aisup;   g_aisup=$REPLY
+}
+
+# common_lines -> the section lines every `add` writes (reads the caller's
+# type, project, rw, rwfile, ro, envs, runs, aisup and g_* variables)
+common_lines() {
+  local x
+  [[ $type == "$g_type" ]]       || printf 'type = %s\n' "$type"
+  [[ $project == "$g_project" ]] || printf 'project = %s\n' "$project"
+  for x in "${rw[@]}";     do printf 'rw = %s\n' "$x"; done
+  for x in "${rwfile[@]}"; do printf 'rw-file = %s\n' "$x"; done
+  for x in "${ro[@]}";     do printf 'ro = %s\n' "$x"; done
+  [[ $envs == - ]] || printf 'env-pass = %s\n' "$envs"
+  [[ $runs == - ]] || printf 'runs = %s\n' "$runs"
+  [[ $aisup == "$g_aisup" ]] || printf 'aisup = %s\n' "$aisup"
+}
+
 # -----------------------------------------------------------------------------
 # small interactive helpers (always read the keyboard, even inside loops)
 # -----------------------------------------------------------------------------
@@ -315,21 +361,9 @@ cmd_list() {
   # first use after a root install: create your config from the defaults
   if (( EUID != 0 )) && runner >/dev/null; then ensure_conf "$CONF" "$(installed_lib)"; fi
   [[ -f $TOOLS ]] || { echo "no tools yet ($TOOLS): $P_ADMIN add"; return 0; }
-  echo "Config:  $(_show "$TOOLS") (globals) + $(_show "$(conf_tools_dir "$TOOLS")")/<tool>.conf   (also $P_POLICY_FILE, $P_SECRETS_CONF there)"
+  echo "Config:  $(tildify "$TOOLS") (globals) + $(tildify "$(conf_tools_dir "$TOOLS")")/<tool>.conf   (also $P_POLICY_FILE, $P_SECRETS_CONF there)"
   echo
   list_tools "$TOOLS"
-  # old form: tools still written as [sections] of tools.conf
-  local -a old=()
-  mapfile -t old < <(conf_old_tools "$TOOLS")
-  if (( ${#old[@]} )) && (( EUID != 0 )); then
-    echo
-    echo "${#old[@]} tool(s) still in $P_TOOLS_FILE as [sections] (old form): ${old[*]}"
-    if ask_yn "Move each to its own file in $P_TOOLS_DIR/ now? (undo: $P_UNDO last)" y; then
-      move_old_tools "${old[@]}"
-    else
-      echo "Not moved. They keep working; each start of add/list/update reminds you."
-    fi
-  fi
   # offer to fix what can be fixed (as your user, once installed)
   (( LIST_TODO )) || return 0
   if (( EUID == 0 )) || ! runner >/dev/null; then return 0; fi
@@ -339,21 +373,6 @@ cmd_list() {
   else
     echo "Nothing changed. They still run UNSANDBOXED."
   fi
-}
-
-# move_old_tools NAME... -> each [NAME] section of tools.conf becomes
-# tools.d/NAME.conf (same lines), in one logged run
-move_old_tools() {
-  local n s e f tmp
-  for n in "$@"; do
-    f=$(conf_tool_file "$TOOLS" "$n")
-    if [[ -e $f ]]; then warn "[$n] is in $P_TOOLS_FILE and in $(_show "$f"): keep one by hand"; continue; fi
-    read -r s e < <(sec_bounds "$TOOLS" "$n")
-    tmp=$(mktemp)
-    sed -n "$((s + 1)),${e}p" "$TOOLS" > "$tmp"
-    save_tool "$n" "$tmp"; rm -f "$tmp"
-    echo "moved:      [$n] -> $(_show "$f")"
-  done
 }
 
 cmd_check() {
@@ -415,7 +434,7 @@ cmd_install() {
     if [[ -n ${SUDO_USER:-} ]]; then warn "sudo works, but a real root login (su -) is preferred"; fi
   else
     [[ ! -x $SYS_BIN/$P_NAME ]] || die "root already installed it system-wide; just run: $P_ADMIN list"
-    warn "user install into $(_show "$USR_BIN"). It works, but a ROOT install is preferred"
+    warn "user install into $(tildify "$USR_BIN"). It works, but a ROOT install is preferred"
     warn "(su -, then bash install.sh): the programs are then root-owned and"
     warn "nothing running as you can modify them."
   fi
@@ -584,7 +603,7 @@ home_candidates() {
 # rate_path PATH NAME...  ->  sets R_KIND (dir|file|link?) R_SCORE (0-5)
 #   R_WHY (one-line hint) R_DEF (w|r|f|n suggested) R_LOCK (non-empty = can't add)
 rate_path() {
-  local p=$1 base loc exact=no n o owner op rp shared=""
+  local p=$1 base loc exact=no n o owner op shared=""
   shift
   R_LOCK="" R_DEF=n R_SCORE=0
   if   [[ -d $p ]]; then R_KIND=dir
@@ -597,10 +616,8 @@ rate_path() {
   if o=$(touches_secret "$p"); then
     R_SCORE=0 R_LOCK=x R_WHY="SECRET ($(tildify "$o")) - never visible inside"; return 0
   fi
-  rp=$(readlink -m -- "$p")
   while IFS=$'\t' read -r owner op; do
-    op=$(readlink -m -- "$op")
-    if [[ $rp == "$op" || $rp == "$op"/* || $op == "$rp"/* ]]; then
+    if overlaps "$p" "$op"; then
       [[ " $shared " == *" [$owner] "* ]] || shared+=" [$owner]"
     fi
   done < <(conf_data_paths "$TOOLS")
@@ -721,18 +738,15 @@ pick_home_paths() {
   done
 }
 
-# add_command QUERY "COMMAND ARGS" — the rest of `add` for a tool that is
-# not installed: no rename, no wrapper; a section with `run = COMMAND`.
+# add_command QUERY "COMMAND ARGS": the rest of `add` for a tool that is not
+# installed: no rename, no wrapper; a section with `run = COMMAND`.
 add_command() {
-  local q=$1 cmd=$2 def name type project g_type g_project g_aisup x
-  conf_global "$TOOLS" type;    g_type=$REPLY
-  conf_global "$TOOLS" project; g_project=$REPLY
-  conf_global "$TOOLS" aisup;   g_aisup=$REPLY
+  local q=$1 cmd=$2 def name type project g_type g_project g_aisup x section tmp more
+  local -a ro=() rw=() rwfile=() names=()
+  local envs aisup=no runs="-"
+  global_defaults
   def=$(printf '%s' "$q" | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9_-]/-/g')
-  name=$(ask "Profile name (its [section] in $P_TOOLS_FILE; you start it with: $P_NAME <name>)" "$def")
-  [[ $name =~ ^[A-Za-z0-9_-]+$ && $name != "$P_TEST_PROFILE" && $name != secrets ]] \
-    || die "bad name '$name' ($P_TEST_PROFILE and secrets are reserved)"
-  if conf_has_tool "$TOOLS" "$name"; then die "'$name' already exists (remove it first)"; fi
+  ask_new_name "Profile name (you start it with: $P_NAME <name>)" "$def"; name=$REPLY
   type=$(ask "Type: cli (terminal) or gui (window)" "$g_type")
   [[ $type == cli || $type == gui ]] || die "type must be cli or gui"
   echo "Its project folder is where it starts and what it may write: for a source"
@@ -741,47 +755,26 @@ add_command() {
   [[ -n $project ]] || die "it needs a project folder (or cwd)"
 
   # its own config / state in your home (invisible inside unless picked)
-  local -a ro=() rw=() rwfile=() names=()
-  local more
   echo
   more=$(ask "Other names its files in your home may use, space-separated ('-' = none)" "$(name_aliases "$q" "$name")")
   names=("$q"); [[ $name == "$q" ]] || names+=("$name")
   [[ $more == - ]] || { read -ra x <<<"$more"; names+=("${x[@]}"); }
   pick_home_paths "${names[@]}"
 
-  local envs aisup=no runs="-" others
   envs=$(ask "Env variables to pass in, e.g. API keys ('-' = none)" "-")
   if ask_yn "Ask before it runs unknown programs (aisup)?" "$([[ $g_aisup == yes ]] && echo y || echo n)"; then aisup=yes; fi
-  others=$(other_tools "$name")
-  if [[ -n ${others// /} ]]; then
-    echo "Your other sandboxed tools: $others"
-    while :; do
-      runs=$(ask "Tools it may run, with their files ('-' = none)" "-")
-      [[ $runs == - ]] && break
-      runs=${runs//,/ }
-      runs_ok "$runs" "$others" && break
-    done
-  fi
+  ask_runs "$name"; runs=$REPLY
 
-  local section
   section=$(
     printf '# added by %s on %s: not installed, start it with: %s %s\n' "$P_ADMIN" "$(date +%F)" "$P_NAME" "$name"
     printf 'run = %s\n' "$cmd"
-    [[ $type == "$g_type" ]]       || printf 'type = %s\n' "$type"
-    [[ $project == "$g_project" ]] || printf 'project = %s\n' "$project"
-    for x in "${rw[@]}";     do printf 'rw = %s\n' "$x"; done
-    for x in "${rwfile[@]}"; do printf 'rw-file = %s\n' "$x"; done
-    for x in "${ro[@]}";     do printf 'ro = %s\n' "$x"; done
-    [[ $envs == - ]] || printf 'env-pass = %s\n' "$envs"
-    [[ $runs == - ]] || printf 'runs = %s\n' "$runs"
-    [[ $aisup == "$g_aisup" ]] || printf 'aisup = %s\n' "$aisup"
+    common_lines
   )
   echo
-  echo "This will be saved as $(_show "$(conf_tool_file "$TOOLS" "$name")"):"
+  echo "This will be saved as $(tildify "$(conf_tool_file "$TOOLS" "$name")"):"
   echo "$section"
   echo
-  local tmp; tmp=$(mktemp)
-  printf '%s\n' "$section" > "$tmp"
+  tmp=$(mktemp); printf '%s\n' "$section" > "$tmp"
   if ! conf_load "$TOOLS" "$name" "$tmp"; then rm -f "$tmp"; die "[$name] refused (see above) — nothing saved"; fi
   ask_yn "Save?" y || { rm -f "$tmp"; echo "nothing saved"; return 0; }
   save_tool "$name" "$tmp"; rm -f "$tmp"
@@ -795,7 +788,7 @@ cmd_add() {
   need_installed
   ensure_conf "$CONF" "$(installed_lib)"
   local q=${1:-}
-  if [[ -z $q ]]; then tty_read q 'AI tool to search for (e.g. claude, cursor, aider): '; fi
+  if [[ -z $q ]]; then tty_read q 'AI tool to search for (e.g. ai-tool, ai-app, other-tool): '; fi
   [[ $q =~ ^[A-Za-z0-9._-]+$ ]] || die "use letters, digits, . _ - only"
 
   # --- 1. find the program(s) -----------------------------------------------
@@ -870,15 +863,10 @@ cmd_add() {
   # suggestions = your global lines in tools.conf; a value equal to the
   # global one is not written into the section (the global applies)
   local def name type guess project g_type g_project g_aisup
-  conf_global "$TOOLS" type;    g_type=$REPLY
-  conf_global "$TOOLS" project; g_project=$REPLY
-  conf_global "$TOOLS" aisup;   g_aisup=$REPLY
+  global_defaults
   guess=$g_type
   def=$(basename "$exe" | tr 'A-Z' 'a-z' | sed 's/\.appimage$//; s/[^a-z0-9_-]/-/g')
-  name=$(ask "Profile name (its [section] in $P_TOOLS_FILE)" "$def")
-  [[ $name =~ ^[A-Za-z0-9_-]+$ && $name != "$P_TEST_PROFILE" && $name != secrets ]] \
-    || die "bad name '$name' ($P_TEST_PROFILE and secrets are reserved)"
-  if conf_has_tool "$TOOLS" "$name"; then die "'$name' already exists (remove it first)"; fi
+  ask_new_name "Profile name" "$def"; name=$REPLY
 
   if (( ${#apps[@]} )) || [[ $electron == yes ]]; then guess=gui; fi
   type=$(ask "Type: cli (terminal) or gui (window)" "$guess")
@@ -921,7 +909,7 @@ cmd_add() {
   local -a ro=() rw=() rwfile=() names=()
   local c rel ans more
   echo
-  echo "Its files in your home may use other names (e.g. VS Code: code -> ~/.vscode)."
+  echo "Its files in your home may use other names (e.g. an editor: editor -> ~/.editor)."
   more=$(ask "Other names to search for, space-separated ('-' = none)" "$(name_aliases "$q" "$name")")
   names=("$q"); [[ $name == "$q" ]] || names+=("$name")
   [[ $more == - ]] || { read -ra x <<<"$more"; names+=("${x[@]}"); }
@@ -930,7 +918,7 @@ cmd_add() {
   # program installed inside your home: its folder must be visible (read-only).
   # - an npm package needs its WHOLE package folder (vendor/, node_modules/),
   #   not just the bin/ folder its entry script sits in
-  # - a versions/ folder (Claude Code style): new versions land there and the
+  # - a versions/ folder (some AI tools update this way): new versions land there and the
   #   launcher is left alone, so also run the newest one (exec-newest)
   local newest=""
   if [[ $(basename "$appdir") == versions ]]; then newest="$(tildify "$appdir")/*"; fi
@@ -959,19 +947,10 @@ cmd_add() {
   args=$(ask "Extra program arguments ('-' = none)" "$args_def")
   envs=$(ask "Env variables to pass in, e.g. API keys ('-' = none)" "-")
   if ask_yn "Ask before it runs unknown programs (aisup)?" "$([[ $g_aisup == yes ]] && echo y || echo n)"; then aisup=yes; fi
-  # other sandboxed tools it starts (vscode -> copilot, a CLI -> a GUI app):
+  # other sandboxed tools it starts (an editor -> another tool, a CLI -> a GUI app):
   # they run inside its sandbox, which then also gets their files
-  local runs="-" others
-  others=$(other_tools "$name")
-  if [[ -n ${others// /} ]]; then
-    echo "Your other sandboxed tools: $others"
-    while :; do
-      runs=$(ask "Tools it may run, with their files ('-' = none)" "-")
-      [[ $runs == - ]] && break
-      runs=${runs//,/ }
-      runs_ok "$runs" "$others" && break
-    done
-  fi
+  local runs="-"
+  ask_runs "$name"; runs=$REPLY
   if [[ $type == gui ]]; then                              # app's own helpers
     for r in "${reals[@]}"; do
       [[ $r != "$HOME"/* ]] || continue
@@ -990,19 +969,12 @@ cmd_add() {
       printf 'wrapped = %s\n' "$(tildify "${exes[i]}")"   # the original path, now the wrapper
     done
     [[ -z $newest ]] || printf 'exec-newest = %s\n' "$newest"   # always run the newest version
-    [[ $type == "$g_type" ]]       || printf 'type = %s\n' "$type"
-    [[ $project == "$g_project" ]] || printf 'project = %s\n' "$project"
-    for x in "${rw[@]}";     do printf 'rw = %s\n' "$x"; done
-    for x in "${rwfile[@]}"; do printf 'rw-file = %s\n' "$x"; done
-    for x in "${ro[@]}";     do printf 'ro = %s\n' "$x"; done
+    common_lines
     [[ $args == - ]] || printf 'args = %s\n' "$args"
-    [[ $envs == - ]] || printf 'env-pass = %s\n' "$envs"
-    for x in "${allow[@]}";  do printf 'exec-allow = %s\n' "$x"; done
-    [[ $runs == - ]] || printf 'runs = %s\n' "$runs"
-    [[ $aisup == "$g_aisup" ]] || printf 'aisup = %s\n' "$aisup"
+    for x in "${allow[@]}"; do printf 'exec-allow = %s\n' "$x"; done
   )
   echo
-  echo "This will be saved as $(_show "$(conf_tool_file "$TOOLS" "$name")"):"
+  echo "This will be saved as $(tildify "$(conf_tool_file "$TOOLS" "$name")"):"
   echo "$section"
   echo
   # same checks as at every start; shared files only give a hint
@@ -1034,22 +1006,11 @@ cmd_add() {
   echo "Done. ${exes[*]} now start(s) sandboxed, from anywhere."
 }
 
-# drop_section FILE NAME -> FILE without the lines from "[NAME]" up to the
-# next "[section]" (the old form of a tool in tools.conf)
-drop_section() {
-  awk -v sec="[$2]" '
-    { t = $0; sub(/#.*/, "", t); gsub(/^[ \t]+|[ \t]+$/, "", t) }
-    t ~ /^\[.*\]$/ { skip = (t == sec) }
-    !skip
-  ' "$1"
-}
-# save_tool NAME FILE -> FILE becomes tools.d/NAME.conf (600); an old [NAME]
-# section of tools.conf goes in the same run (undo brings both back)
+# save_tool NAME FILE -> FILE becomes tools.d/NAME.conf (600)
 save_tool() {
   local f; f=$(conf_tool_file "$TOOLS" "$1")
   act_mkdir "$(dirname "$f")" 700
   act_write "$f" 600 < "$2"
-  if conf_old_tools "$TOOLS" | grep -qx -- "$1"; then act_write "$TOOLS" keep < <(drop_section "$TOOLS" "$1"); fi
 }
 
 cmd_remove() {
@@ -1063,10 +1024,9 @@ cmd_remove() {
   local i
   for i in "${!T_WRAPS[@]}"; do unwrap_original "$name" "${T_WRAPS[i]}" "${T_EXECS[i]}"; done
   local f; f=$(conf_tool_file "$TOOLS" "$name")
-  if [[ -f $f ]]; then act_rm "$f"; else f=$TOOLS; fi
-  if conf_old_tools "$TOOLS" | grep -qx -- "$name"; then act_write "$TOOLS" keep < <(drop_section "$TOOLS" "$name"); fi
-  echo "removed [$name]: $(_show "$f") (undo: $P_UNDO last)"
-  [[ -z $T_POLICY$T_SECRETS ]] || echo "Its own files are kept: ${T_POLICY:+$(_show "$T_POLICY") }${T_SECRETS:+$(_show "$T_SECRETS")}"
+  act_rm "$f"
+  echo "removed [$name]: $(tildify "$f") (undo: $P_UNDO last)"
+  [[ -z $T_POLICY$T_SECRETS ]] || echo "Its own files are kept: ${T_POLICY:+$(tildify "$T_POLICY") }${T_SECRETS:+$(tildify "$T_SECRETS")}"
   if (( ${#T_RUN[@]} )); then echo "Its data is untouched."
   else echo "Its data is untouched; '$name' now runs unsandboxed again."; fi
 }
@@ -1078,10 +1038,10 @@ cmd_remove() {
 # SEC = the lines of the [section] being edited (header excluded, comments kept)
 sec_key() {      # sec_key LINE -> its key ("key = v", or a bare "key" that clears it)
   strip "${1%%#*}"
-  if [[ $REPLY == *=* ]]; then strip "${REPLY%%=*}"; printf '%s' "$REPLY"
-  elif [[ -n $REPLY && $REPLY != "["* ]]; then printf '%s' "$REPLY"; fi
+  [[ -n $REPLY && $REPLY != "["* ]] || return 0
+  _split "$REPLY"; printf '%s' "$_K"
 }
-sec_val() { local l; l=$(trim "${1%%#*}"); trim "${l#*=}"; }
+sec_val() { strip "${1%%#*}"; _split "$REPLY"; printf '%s' "$_V"; }
 sec_all() {      # sec_all KEY -> every value of KEY, space-joined (status 1 if none)
   local l out="" found=1
   for l in "${SEC[@]}"; do
@@ -1114,12 +1074,6 @@ sec_has() {      # sec_has KEY VALUE -> a KEY line with exactly VALUE exists
   done
   return 1
 }
-sec_bounds() {   # sec_bounds FILE NAME -> "HEADER_LINE LAST_LINE" of [NAME]
-  awk -v sec="[$2]" '
-    { t = $0; sub(/#.*/, "", t); gsub(/^[ \t]+|[ \t]+$/, "", t) }
-    t ~ /^\[.*\]$/ { if (s && !e) e = NR - 1; if (t == sec && !s) s = NR }
-    END { if (s) print s, (e ? e : NR) }' "$1"
-}
 sec_show() {     # the section's settings, without comments and blank lines
   local l
   for l in "${SEC[@]}"; do
@@ -1131,18 +1085,11 @@ sec_show() {     # the section's settings, without comments and blank lines
 g() { conf_global "$TOOLS" "$1"; echo "${REPLY:-none} (global)"; }   # g KEY -> its global value, for the menu
 
 update_tool() {
-  local name=$1 s e l x p ans key tmp
+  local name=$1 l x p ans key tmp
   conf_has_tool "$TOOLS" "$name" || die "'$name' is not configured (add it with: $P_ADMIN add)"
   local -a SEC=() before=() idx=() items=()
-  # its file (tools.d/NAME.conf); an old [section] of tools.conf is moved
-  # there when saved
   local tfile; tfile=$(conf_tool_file "$TOOLS" "$name")
-  if [[ -f $tfile ]]; then mapfile -t SEC < "$tfile"
-  else
-    read -r s e < <(sec_bounds "$TOOLS" "$name")
-    mapfile -t SEC < <(sed -n "$((s + 1)),${e}p" "$TOOLS")
-    echo "note: [$name] is still a [section] of $P_TOOLS_FILE; saving moves it to $(_show "$tfile")"
-  fi
+  mapfile -t SEC < "$tfile"
   before=("${SEC[@]}")
   secrets_load "$(installed_lib)"
 
@@ -1176,8 +1123,8 @@ update_tool() {
            if [[ $p != /* ]]; then echo "  use cwd, a full path or ~/..."; continue; fi
            p=$(readlink -m -- "$p")
            if [[ $p == / || $p == "$HOME" ]]; then echo "  refused: that is your whole home (or /)"; continue; fi
-           if l=$(touches_secret "$p"); then echo "  refused: it would expose the secret $(_show "$l")"; continue; fi
-           x=$(_show "$p")
+           if l=$(touches_secret "$p"); then echo "  refused: it would expose the secret $(tildify "$l")"; continue; fi
+           x=$(tildify "$p")
          fi
          sec_set project "$x" ;;
       1) choose "Type: " "cli (terminal)" "gui (window: Wayland, GPU)"
@@ -1188,17 +1135,17 @@ update_tool() {
          if [[ $p != /* ]]; then echo "  use a full path (or ~/...)"; continue; fi
          p=$(readlink -m -- "$p")
          rate_path "$p" "$name"
-         if [[ $R_LOCK == missing ]]; then echo "  $(_show "$p") does not exist yet: it will be created as a folder at the first run"
+         if [[ $R_LOCK == missing ]]; then echo "  $(tildify "$p") does not exist yet: it will be created as a folder at the first run"
          elif [[ -n $R_LOCK ]]; then echo "  refused: $R_WHY"; continue; fi
          if [[ -f $p ]]; then
-           ask_yn "  $(_show "$p") is a file: let it read and write it?" y || continue
+           ask_yn "  $(tildify "$p") is a file: let it read and write it?" y || continue
            key=rw-file
          else
-           ans=$(ask "  $(_show "$p")/  w=read-write r=read-only" w)
+           ans=$(ask "  $(tildify "$p")/  w=read-write r=read-only" w)
            case $ans in w*) key=rw ;; r*) key=ro ;; *) echo "  nothing added"; continue ;; esac
          fi
-         if sec_has "$key" "$(_show "$p")"; then echo "  already there"; continue; fi
-         sec_append "$key = $(_show "$p")" ;;
+         if sec_has "$key" "$(tildify "$p")"; then echo "  already there"; continue; fi
+         sec_append "$key = $(tildify "$p")" ;;
       3) idx=() items=()
          for x in "${!SEC[@]}"; do
            key=$(sec_key "${SEC[x]}")
@@ -1218,22 +1165,18 @@ update_tool() {
       5) x=$(ask "Env variables to pass in, e.g. API keys ('-' = none)" "$(sec_all env-pass || echo -)")
          [[ $x == - ]] && x=""
          if [[ -n $x && ! $x =~ ^[A-Za-z_][A-Za-z0-9_]*([[:space:]]+[A-Za-z_][A-Za-z0-9_]*)*$ ]]; then
-           echo "  variable NAMES only, space-separated (e.g. ANTHROPIC_API_KEY OPENAI_API_KEY)"; continue
+           echo "  variable NAMES only, space-separated (e.g. SERVICE_API_KEY OTHER_API_KEY)"; continue
          fi
          sec_set env-pass "$x" ;;
       6) x=$(sec_all aisup) || { conf_global "$TOOLS" aisup; x=$REPLY; }
          if ask_yn "Ask before it runs unknown programs (aisup)?" "$([[ $x == yes ]] && echo y || echo n)"
          then sec_set aisup yes; else sec_set aisup no; fi ;;
-      7) local others
-         others=$(other_tools "$name")
+      7) local others; others=$(other_tools "$name")
          if [[ -z ${others// /} ]]; then echo "  you have no other sandboxed tools"; continue; fi
-         echo "Your other sandboxed tools: $others"
-         x=$(ask "Tools it may run, with their files ('-' = none)" "$(sec_all runs || echo -)")
-         [[ $x == - ]] && x=""; x=${x//,/ }
-         runs_ok "$x" "$others" || continue
-         sec_set runs "$(trim "$x")" ;;
+         ask_runs "$name" "$(sec_all runs || echo -)"
+         if [[ $REPLY == - ]]; then sec_set runs ""; else sec_set runs "$REPLY"; fi ;;
       8|9) if (( CHOICE_I == 8 )); then key=policy l=$P_POLICY_FILE; else key=secrets l=$P_SECRETS_CONF; fi
-         x=$(ask "File in $(_show "$CONF") for its $key, used INSTEAD of the shared $l ('-' = the shared one)" \
+         x=$(ask "File in $(tildify "$CONF") for its $key, used INSTEAD of the shared $l ('-' = the shared one)" \
                  "$(sec_all "$key" || echo "$key-$name.conf")")
          if [[ $x == - ]]; then sec_set "$key" ""; continue; fi
          if ! p=$(conf_ref "$x"); then
@@ -1243,7 +1186,7 @@ update_tool() {
            act_mkdir "$(dirname "$p")" 700
            if [[ -f $CONF/$l ]]; then act_write "$p" 600 < "$CONF/$l"
            else secrets_conf_template "$([[ $(readlink -m -- "$(installed_lib)") == "$SECRETS_ROOT_LIB" ]] && echo user-root || echo user)" | act_write "$p" 600; fi
-           echo "  created $(_show "$p"): edit it, it applies from the next start"
+           echo "  created $(tildify "$p"): edit it, it applies from the next start"
          fi
          sec_set "$key" "$x" ;;
       10) choose "Network: " "private (internet, not your localhost)" "host (your network, with every localhost service)" "none (no network)"
@@ -1268,7 +1211,7 @@ update_tool() {
          echo
          diff -u --label "before" --label "after" <(printf '%s\n' "${before[@]}") "$tmp" | tail -n +3 || true
          echo
-         if ! ask_yn "Save this to $(_show "$tfile")?" y; then rm -f "$tmp"; continue; fi
+         if ! ask_yn "Save this to $(tildify "$tfile")?" y; then rm -f "$tmp"; continue; fi
          save_tool "$name" "$tmp" || { rm -f "$tmp"; die "could not write $tfile"; }
          rm -f "$tmp"
          echo "saved [$name] (undo: $P_UNDO last). It applies from the next start of '$name'."
@@ -1298,7 +1241,7 @@ update_secrets() {
   before=("${LINES[@]}")
   SECRETS=()
   secrets_parse "$lib/$P_SECRETS_LIST" deny || die "fix $lib/$P_SECRETS_LIST first"
-  for p in "${SECRETS[@]}"; do builtin+=("$(_show "$p")"); done
+  for p in "${SECRETS[@]}"; do builtin+=("$(tildify "$p")"); done
 
   while :; do
     rules=() ri=()
@@ -1307,7 +1250,7 @@ update_secrets() {
       [[ -z $l ]] || { rules+=("$l"); ri+=("$i"); }
     done
     echo
-    echo "$(_show "$file")  (${#builtin[@]} built-in entries in $(_show "$lib/$P_SECRETS_LIST"))"
+    echo "$(tildify "$file")  (${#builtin[@]} built-in entries in $(tildify "$lib/$P_SECRETS_LIST"))"
     if (( ${#rules[@]} )); then printf '    %s\n' "${rules[@]}"; else echo "    (no rules of your own yet)"; fi
     echo
     items=("hide a path from every tool (deny)")
@@ -1319,7 +1262,7 @@ update_secrets() {
          [[ $x != - ]] || continue
          p=$(expand_home "$x")
          if [[ $p != /* || $p == / ]]; then echo "  use a full path (or ~/...)"; continue; fi
-         x="deny $(_show "$(readlink -m -- "$p")")"
+         x="deny $(tildify "$(readlink -m -- "$p")")"
          if [[ " ${rules[*]} " == *" $x "* ]]; then echo "  already there"; continue; fi
          LINES+=("$x") ;;
       1) [[ $words == *allow* ]] || { echo "  your file may only ADD secrets: ask root to put 'allow PATH' in $SECRETS_CONF"; continue; }
@@ -1347,7 +1290,7 @@ update_secrets() {
          echo
          diff -u --label "before" --label "after" "$file" "$tmp" | tail -n +3 || true
          echo
-         if ! ask_yn "Save this to $(_show "$file")?" y; then rm -f "$tmp"; continue; fi
+         if ! ask_yn "Save this to $(tildify "$file")?" y; then rm -f "$tmp"; continue; fi
          act_write "$file" "$mode" < "$tmp" || { rm -f "$tmp"; die "could not write $file"; }
          rm -f "$tmp"
          if ( secrets_load "$lib" ) >/dev/null; then

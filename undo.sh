@@ -20,8 +20,7 @@ if [[ -f $HERE/lib.sh ]]; then source "$HERE/lib.sh"          # state folder / s
 elif [[ -n $LIB_DIR && -f $LIB_DIR/lib.sh ]]; then source "$LIB_DIR/lib.sh"
 else echo "undo: lib.sh not found next to $0 or in '$LIB_DIR'" >&2; exit 1; fi
 
-die()  { echo "$P_UNDO: $*" >&2; exit 1; }
-warn() { echo "$P_UNDO: warning: $*" >&2; }
+DIE_TAG=$P_UNDO
 
 if (( EUID == 0 )); then STATE=$P_SYSTEM_STATE
 else STATE=$P_USER_STATE; fi

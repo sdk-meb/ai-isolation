@@ -1,16 +1,7 @@
 #!/usr/bin/env bash
-# =============================================================================
-# ai-sandbox — run an AI tool inside bubblewrap, as your tools.conf says
-#
-#   ai-sandbox <tool> [args...]   You rarely type this: the wrapper at the
-#                                 tool's original path runs `ai-sandbox run
-#                                 [--via ORIG] <tool>`, so every caller is sandboxed.
-#                                 A tool with `run = COMMAND` (not installed,
-#                                 no wrapper) is started only this way.
-#   Manage tools with: ai-sandbox-admin
-#
-# Config: ~/.config/ai-sandbox/ (never visible inside).
-# Knobs: AI_PROJECT=/dir  AISUP=1  AI_NEW_SESSION=0  AI_DEBUG=1  (see README)
+# ai-sandbox — run an AI tool inside bubblewrap, as its config says.
+#   ai-sandbox <tool> [args...]   the wrappers call this (ai-sandbox run <tool>)
+#   Manage tools with ai-sandbox-admin. Config: ~/.config/ai-sandbox/ (never visible inside).
 # =============================================================================
 set -euo pipefail
 
@@ -20,16 +11,6 @@ LIB_DIR=""      # written by install: the installed lib folder (empty = source f
 LIB=${LIB_DIR:-$HERE}
 # shellcheck source=lib.sh
 source "$LIB/lib.sh"      # also loads paths.conf: every name and folder (P_*)
-# A refused start: on stderr, in the error log, and as a dialog when there is
-# no terminal to see it (a tool started from the menu would just not open).
-die() {
-  echo "$P_NAME: $*" >&2
-  err_log "$*"
-  if [[ ! -t 2 && -n ${WAYLAND_DISPLAY:-}${DISPLAY:-} ]] && command -v "$P_DIALOG" >/dev/null; then
-    "$P_DIALOG" --error --title "$P_ERROR_TITLE" --text "$*" 2>/dev/null || true
-  fi
-  exit 1
-}
 CONF_CACHE=1   # the launcher never writes the config: read it once
 CONF_HINTS=0   # "shared with [x]" hints: add/list show them, not every start
 
@@ -41,7 +22,7 @@ read -ra INSIDE_PATH <<<"$P_INSIDE_PATH"
 # =============================================================================
 # 0. Already inside a sandbox? Then don't build another one.
 # =============================================================================
-# A sandboxed tool may call another sandboxed tool (e.g. claude runs `cursor`,
+# A sandboxed tool may call another sandboxed tool (e.g. one AI tool runs another,
 # whose wrapper in /usr/bin is visible inside). The caller is already behind
 # the walls, so run the real program right here, in the CURRENT sandbox: it
 # gets the caller's walls (never more than that), not its own tools.conf entry
@@ -132,8 +113,8 @@ if [[ $NAME == "$P_TEST_PROFILE" ]]; then
   T_EXEC=$P_INSIDE_SHELL
 else
   rc=0; conf_load "$TOOLS" "$NAME" || rc=$?
-  (( rc != 1 )) || die "'$NAME' is not in $(_show "$TOOLS") (add it: $P_ADMIN add $NAME)"
-  (( rc == 0 )) || die "[$NAME] has config errors (above; also in $(_show "$P_USER_STATE/$P_ERROR_LOG"))"
+  (( rc != 1 )) || die "'$NAME' is not in $(tildify "$TOOLS") (add it: $P_ADMIN add $NAME)"
+  (( rc == 0 )) || die "[$NAME] has config errors (above; also in $(tildify "$P_USER_STATE/$P_ERROR_LOG"))"
   # its own file (tools.d/NAME.conf) and that folder: yours, private
   if [[ -n $T_FILE ]]; then conf_owned "$(dirname "$T_FILE")"; conf_owned "$T_FILE"; fi
 fi
@@ -154,43 +135,8 @@ fi
 # its own exec rules (policy = FILE): used INSTEAD of policy.conf
 if [[ -n $T_POLICY ]]; then conf_owned "$T_POLICY"; POLICY=$T_POLICY; fi
 
-# runs = B C ...: this tool starts those sandboxed tools (vscode -> copilot,
-# a CLI -> a GUI app). They run inside THIS sandbox (see section 3), so it
-# also gets their files, env and exec rules, and the GUI parts (Wayland, GPU)
-# if one of them is a gui tool. All of it goes through the same checks below.
-RUNS_GUI=0
-for b in "${T_RUNS[@]}"; do
-  [[ $b != "$NAME" ]] || continue
-  if ! got=$(conf_load "$TOOLS" "$b" && {
-        printf 'type\t%s\n' "$T_TYPE"
-        for x in "${T_RW[@]}";        do printf 'rw\t%s\n' "$x"; done
-        for x in "${T_RWFILE[@]}";    do printf 'rw-file\t%s\n' "$x"; done
-        for x in "${T_RO[@]}";        do printf 'ro\t%s\n' "$x"; done
-        for x in "${T_ENVSET[@]}";    do printf 'env-set\t%s\n' "$x"; done
-        for x in "${T_ENVPASS[@]}";   do printf 'env-pass\t%s\n' "$x"; done
-        for x in "${T_HOSTPORTS[@]}"; do printf 'host-ports\t%s\n' "$x"; done
-        for x in "${T_OPENPORTS[@]}"; do printf 'open-ports\t%s\n' "$x"; done
-        for x in "${T_EXECALLOW[@]}"; do printf 'exec-allow\t%s\n' "$x"; done
-        for x in "${T_SHARE[@]}";     do printf 'share\t%s\n' "$x"; done
-        for x in "${T_SYNC[@]}";      do printf 'sync\t%s\n' "$x"; done; }); then
-    die "[$NAME] runs = $b, but [$b] has config errors (above)"
-  fi
-  while IFS=$'\t' read -r k v; do
-    case $k in
-      type)       if [[ $v == gui ]]; then RUNS_GUI=1; fi ;;
-      rw)         T_RW+=("$v") ;;
-      rw-file)    T_RWFILE+=("$v") ;;
-      ro)         T_RO+=("$v") ;;
-      env-set)    T_ENVSET+=("$v") ;;
-      env-pass)   T_ENVPASS+=("$v") ;;
-      exec-allow) T_EXECALLOW+=("$v") ;;
-      host-ports) T_HOSTPORTS+=("$v") ;;
-      open-ports) T_OPENPORTS+=("$v") ;;
-      share)      T_SHARE+=("$v") ;;
-      sync)       T_SYNC+=("$v") ;;
-    esac
-  done <<<"$got"
-done
+# runs = B C ...: the tools it starts add their files, env and ports (lib.sh).
+runs_merge "$NAME" "$TOOLS"
 
 # share / sync = desktop settings (items in paths.conf). Their files and env
 # vars join ro / env-pass, so they go through the same secret checks below;
@@ -200,13 +146,14 @@ for w in "${T_SHARE[@]}" "${T_SYNC[@]}"; do
   share_parts "$w" || die "[$NAME] share/sync $w: $REPLY"
   T_RO+=("${SHARE_RO[@]}"); T_ENVPASS+=("${SHARE_ENV[@]}")
 done
+conf_uniq
 for w in "${T_SYNC[@]}"; do
   share_parts "$w" || die "[$NAME] sync $w: $REPLY"
   for x in "${SHARE_BUS[@]}"; do
     [[ " ${SYNC_BUS[*]} " == *" $x "* ]] || SYNC_BUS+=("$x")
   done
 done
-# exec-newest: run the newest version in a versions/ folder. Claude Code's
+# exec-newest: run the newest version in a versions/ folder. An AI tool's
 # updater (and others like it) leaves a non-symlink launcher alone and only
 # drops new versions there, so the renamed <prefix><tool> link would go stale.
 # run = COMMAND ...: a tool that is NOT installed (a source checkout, `npx x`,
@@ -248,8 +195,8 @@ fi
 
 BWRAP="$(command -v "$P_BWRAP")" || die "bubblewrap ($P_BWRAP) is not installed"
 
-# Electron "node mode": an Electron app's own CLI script (e.g. /usr/bin/cursor,
-# which runs ELECTRON_RUN_AS_NODE=1 /usr/share/cursor/cursor cli.js "$@") calls
+# Electron "node mode": an Electron app's own CLI script (e.g. /usr/bin/ai-app,
+# which runs ELECTRON_RUN_AS_NODE=1 /usr/share/ai-app/ai-app cli.js "$@") calls
 # the wrapped binary as plain Node. Keep that variable, skip the Electron-only
 # `args`, and let the window that cli.js opens outlive cli.js (see section 4).
 NODE_MODE=0
@@ -264,7 +211,7 @@ else PROJECT=$T_PROJECT
 fi
 p=$PROJECT
 PROJECT=$(readlink -f -- "$p") && [[ -d $PROJECT ]] \
-  || die "[$NAME] project folder $(_show "$p") does not exist (create it, or: $P_ADMIN update $NAME)"
+  || die "[$NAME] project folder $(tildify "$p") does not exist (create it, or: $P_ADMIN update $NAME)"
 read -ra refuse <<<"$P_REFUSE_PROJECT"
 for d in "${refuse[@]}"; do
   [[ $PROJECT != "$d" ]] || die "refusing to expose '$PROJECT'; cd into a project directory first"
@@ -283,18 +230,12 @@ read -ra user_rc <<<"$P_USER_RC"
 PROTECT=("$CONF" "$(act_state_dir)" "$P_USER_LIB"
          "$P_USER_BIN/$P_NAME" "$P_USER_BIN/$P_ADMIN" "$P_USER_BIN/$P_UNDO" "${user_rc[@]}")
 if [[ -n $T_WRAPPED ]]; then PROTECT+=("$T_WRAPPED"); fi   # the wrapper at the original path
-# every OTHER tool's wrapper too (rw = ~/.local/bin would let this tool
-# overwrite them); a plain scan of tools.conf and every tool's file, so a
-# tool with a config error is still protected
-for f in "$TOOLS" "$(conf_tools_dir "$TOOLS")"/*.conf; do
-  [[ -f $f ]] || continue
-  conf_read "$f"
-  while IFS= read -r w; do
-    strip "${w%%#*}"; w=$REPLY
-    [[ $w == wrapped*=* ]] || continue
-    strip "${w#*=}"; home_of "$REPLY"; PROTECT+=("$REPLY")
-  done <<<"$CONF_TEXT"
-done
+# every tool's wrapper too (rw = ~/.local/bin would let this tool overwrite them):
+# read raw, so a tool with a config error is still protected
+while IFS=$'\t' read -r _ k v; do
+  [[ $k == wrapped ]] || continue
+  home_of "$v"; PROTECT+=("$REPLY")
+done < <(conf_tool_kv "$TOOLS")
 exposes() {            # exposes PATH -> prints the protected path it contains
   local w=$1 p
   for p in "${PROTECT[@]}"; do
@@ -330,7 +271,7 @@ pass_env()  { local v; for v in "$@"; do if [[ -n ${!v:-} ]]; then add --setenv 
 # or load a looser seccomp filter.
 if [[ -z $T_NET ]]; then
   T_NET=$P_NET_UNSET
-  warn "[$NAME] has no 'net': using $T_NET — it can reach every service on your localhost. Add 'net = private' above the first [section] of $(_show "$TOOLS")"
+  warn "[$NAME] has no 'net': using $T_NET — it can reach every service on your localhost. Add 'net = private' to the global lines of $(tildify "$TOOLS")"
 fi
 add --unshare-all
 if [[ $T_NET != none ]]; then add --share-net; fi
@@ -380,7 +321,7 @@ for d in "${T_RW[@]}";     do bind_dir "$d"; done
 for f in "${T_RWFILE[@]}"; do bind_file "$f"; done
 
 # The OTHER sandboxed tools in your tools.conf: their real programs, read-only,
-# under their original names. A tool that runs another one (claude -> copilot)
+# under their original names. A tool that runs another one (one tool -> another)
 # then just runs the original program, inside THIS sandbox: no second box,
 # and it gets this tool's walls, never more. Its own files come along only if
 # this tool lists it in `runs =`; else it may have to log in (or use GH_TOKEN...).
@@ -403,10 +344,6 @@ other_programs() {   # -> "real|exec|wrapped|dir (\x1f-separated: a tab
         printf '%s\x1f%s\x1f%s\x1f%s\n' "$r" "$e" "${T_WRAPS[j]:-}" "$d"
       done )
   done
-}
-overlaps() {   # overlaps A B -> A is, contains or sits inside B
-  local a b; a=$(readlink -m -- "$1"); b=$(readlink -m -- "$2")
-  [[ $a == "$b" || $a == "$b"/* || $b == "$a"/* ]]
 }
 dir_ok() {     # dir_ok DIR -> safe to show read-only
   local d=$1 p
@@ -727,8 +664,8 @@ if [[ $NODE_MODE == 1 ]]; then
   # it, reports its exit code, and then waits silently until it is the last
   # process left (pid 1 is bwrap's init; the loop test forks nothing).
   # Its stdout/stderr/exit code go through fifos that ONLY this sh opens (by
-  # path): bwrap itself never holds your terminal or pipe, so `cursor .`,
-  # `$(cursor --version)` and `cursor . | cat` all return when cli.js ends.
+  # path): bwrap itself never holds your terminal or pipe, so `ai-app .`,
+  # `$(ai-app --version)` and `ai-app . | cat` all return when cli.js ends.
   ST=$(mktemp -d "$P_RUNTIME_DIR/.io.XXXXXX")
   mkfifo -m 600 "$ST/out" "$ST/err" "$ST/rc"
   add --bind "$ST" "$P_INSIDE_IO"

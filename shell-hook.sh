@@ -5,7 +5,7 @@
 # ~/.zshrc + ~/.bashrc (user install).
 #
 # Every sandboxed tool is a wrapper at its ORIGINAL path; the real program
-# sits next to it as <prefix><tool>. If an update (e.g. `claude update`)
+# sits next to it as <prefix><tool>. If an update (e.g. `ai-tool update`)
 # put a new real program over the wrapper, this moves it aside and wraps it
 # again. It is silent unless it had to fix something, and it never asks for
 # sudo (for root-owned folders it only warns: run `<admin> list`).
