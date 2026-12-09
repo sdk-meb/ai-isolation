@@ -42,6 +42,19 @@ ai-sandbox-admin list      # يشغّله كل مستخدم: ينشئ ~/.config/
 ai-sandbox-admin check
 ```
 
+## تخطيط المصدر
+
+```
+bin/      ai-sandbox.sh و ai-sandbox-admin.sh و undo.sh   (البرامج)
+lib/      lib.sh (المحمّل) + core و paths و conf و secrets و actlog   (الكود المشترك)
+share/    check.sh و shell-hook.sh و completion.zsh       (تُثبّت بجانب lib)
+config/   paths.conf و tools.conf و policy.conf و secrets.list   (الإعدادات الافتراضية والأسماء)
+src/      aisup.c و aiaudio.c                             (مساعدات seccomp والصوت)
+docs/     diagram.html
+```
+
+يجمع `stage.sh` هذه الملفات في مجلد `build/` واحد مسطح، وهو التخطيط الذي يُثبّت. يفعل `make` ذلك ويبني المساعدين الاثنين داخل `build/`. يشغّل `install.sh` و `uninstall.sh` الأمر `stage.sh` أولا.
+
 ## الاستخدام اليومي
 
 | الأمر | ما يفعله |

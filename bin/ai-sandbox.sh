@@ -8,7 +8,7 @@ set -euo pipefail
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 HERE="$(dirname "$SELF")"
 LIB_DIR=""      # written by install: the installed lib folder (empty = source folder)
-LIB=${LIB_DIR:-$HERE}
+LIB=${LIB_DIR:-$HERE/../build}
 # shellcheck source=lib.sh
 source "$LIB/lib.sh"      # also loads paths.conf: every name and folder (P_*)
 CONF_CACHE=1   # the launcher never writes the config: read it once

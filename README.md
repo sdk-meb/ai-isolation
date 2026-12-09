@@ -42,6 +42,19 @@ Open a new terminal, then check the walls from a throwaway project folder:
 ai-sandbox-admin check
 ```
 
+## Source layout
+
+```
+bin/      ai-sandbox.sh, ai-sandbox-admin.sh, undo.sh   (the programs)
+lib/      lib.sh (loader) + core, paths, conf, secrets, actlog (shared code)
+share/    check.sh, shell-hook.sh, completion.zsh       (installed next to lib)
+config/   paths.conf, tools.conf, policy.conf, secrets.list (defaults and names)
+src/      aisup.c, aiaudio.c                             (seccomp and audio helpers)
+docs/     diagram.html
+```
+
+`stage.sh` copies those into one flat `build/` folder, the layout that is installed. `make` does that and builds the two helpers into `build/`. `install.sh` and `uninstall.sh` run `stage.sh` first.
+
 ## Daily use
 
 | Command | What it does |

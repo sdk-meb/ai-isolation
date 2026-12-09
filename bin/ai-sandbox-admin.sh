@@ -14,11 +14,11 @@
 # =============================================================================
 set -euo pipefail
 
-SRC="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+SRC="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"   # the repo root
 LIB_DIR=""      # written by install: the installed lib folder (empty = source folder)
 
 # shellcheck source=lib.sh
-source "${LIB_DIR:-$SRC}/lib.sh"      # also loads paths.conf: every name and folder (P_*)
+source "${LIB_DIR:-$SRC/build}/lib.sh"      # also loads paths.conf: every name and folder (P_*)
 
 # --- where the programs live (paths.conf) ----------------------------------------
 SYS_BIN=$P_SYSTEM_BIN                 SYS_LIB=$P_SYSTEM_LIB     # root install
@@ -35,7 +35,7 @@ runner()        { if [[ -x $SYS_BIN/$P_NAME ]]; then echo "$SYS_BIN/$P_NAME"
                   else return 1; fi; }
 installed_lib() { if [[ -x $SYS_BIN/$P_NAME ]]; then echo "$SYS_LIB"
                   elif [[ -x $USR_BIN/$P_NAME ]]; then echo "$USR_LIB"
-                  else echo "$SRC"; fi; }
+                  else echo "$SRC/build"; fi; }
 
 need_user() {
   [[ $EUID -ne 0 ]] || die "run this as your normal user: the config is per user ($(tildify "$CONF"))"
@@ -443,7 +443,7 @@ cmd_install() {
   # stops anywhere, `<state>/ai-sandbox-undo last` reverses what it did. It
   # stays there after an uninstall too (and does `uninstall --purge`).
   _act_init
-  act_keep_undo "$SRC/$P_SRC_UNDO" "$SRC"
+  act_keep_undo "$SRC/$P_SRC_UNDO" "$SRC/build"
   echo "undo:       $(act_state_dir)/$P_UNDO last    (reverses this install, even if it stops half-way)"
 
   act_mkdir "$BIN" 755
@@ -454,12 +454,13 @@ cmd_install() {
   local -a files
   read -ra files <<<"$P_INSTALL_FILES"
   for f in "${files[@]}"; do
-    if [[ $f == "$P_HOOK_SCRIPT" ]]; then   # the hook calls the installed admin by its full path
-      act_write "$LIBDIR/$f" 644 < <(sed "s|^ADMIN=\"\"|ADMIN='$BIN/$P_ADMIN'|; s|^COMPLETION=\"\"|COMPLETION='$LIBDIR/$P_COMPLETION_SCRIPT'|" "$SRC/$f")
-    elif [[ $f == "$P_COMPLETION_SCRIPT" ]]; then
-      act_write "$LIBDIR/$f" 644 < <(sed "s|^_AIS_LAUNCHER=\"\"|_AIS_LAUNCHER='$BIN/$P_NAME'|; s|^_AIS_ADMIN=\"\"|_AIS_ADMIN='$BIN/$P_ADMIN'|; s|^_AIS_UNDO=\"\"|_AIS_UNDO='$BIN/$P_UNDO'|" "$SRC/$f")
+    local name=${f##*/} dst=$LIBDIR/${f##*/}      # installed by file name, flat
+    if [[ $name == "$P_HOOK_SCRIPT" ]]; then   # the hook calls the installed admin by its full path
+      act_write "$dst" 644 < <(sed "s|^ADMIN=\"\"|ADMIN='$BIN/$P_ADMIN'|; s|^COMPLETION=\"\"|COMPLETION='$LIBDIR/$P_COMPLETION_SCRIPT'|" "$SRC/$f")
+    elif [[ $name == "$P_COMPLETION_SCRIPT" ]]; then
+      act_write "$dst" 644 < <(sed "s|^_AIS_LAUNCHER=\"\"|_AIS_LAUNCHER='$BIN/$P_NAME'|; s|^_AIS_ADMIN=\"\"|_AIS_ADMIN='$BIN/$P_ADMIN'|; s|^_AIS_UNDO=\"\"|_AIS_UNDO='$BIN/$P_UNDO'|" "$SRC/$f")
     else
-      act_install "$SRC/$f" "$LIBDIR/$f" 644      # tools/policy.conf = defaults for new users
+      act_install "$SRC/$f" "$dst" 644      # tools/policy.conf = defaults for new users
     fi
   done
   echo "programs:   $BIN/$P_NAME, $BIN/$P_ADMIN, $BIN/$P_UNDO, $LIBDIR/"

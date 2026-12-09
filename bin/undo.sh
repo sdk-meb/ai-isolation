@@ -16,9 +16,11 @@ set -euo pipefail
 
 HERE="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 LIB_DIR=""      # written by install: the installed lib folder
-if [[ -f $HERE/lib.sh ]]; then source "$HERE/lib.sh"          # state folder / source folder
-elif [[ -n $LIB_DIR && -f $LIB_DIR/lib.sh ]]; then source "$LIB_DIR/lib.sh"
+if   [[ -f $HERE/lib.sh ]];                          then LIBF=$HERE            # state folder (its copy)
+elif [[ -n $LIB_DIR && -f $LIB_DIR/lib.sh ]];         then LIBF=$LIB_DIR         # installed lib folder
+elif [[ -f $HERE/../build/lib.sh ]];                  then LIBF=$HERE/../build   # source tree (after stage.sh)
 else echo "undo: lib.sh not found next to $0 or in '$LIB_DIR'" >&2; exit 1; fi
+source "$LIBF/lib.sh"
 
 DIE_TAG=$P_UNDO
 

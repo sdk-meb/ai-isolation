@@ -13,7 +13,7 @@ set -u
 
 HERE="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 source "$HERE/lib.sh"                    # paths.conf: names and folders (P_*)
-SB="${AI_SANDBOX_BIN:-$HERE/$P_SRC_LAUNCHER}"
+SB="${AI_SANDBOX_BIN:-$HERE/../bin/${P_SRC_LAUNCHER##*/}}"   # the admin always passes it
 pass=0 fail=0
 q() { printf '%q' "$1"; }                # a value, quoted for the test code
 

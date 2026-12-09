@@ -1,17 +1,14 @@
-# Build the seccomp exec supervisor and the microphone / speaker guard.
-# aisup needs the headers:  sudo apt install libseccomp-dev
+# Stage build/ (the flat layout, see stage.sh), then compile the two helpers into it.
+# aisup needs the seccomp headers:  sudo apt install libseccomp-dev
 CC     ?= cc
 CFLAGS ?= -O2 -Wall -Wextra
 
-all: aisup aiaudio
-
-aisup: aisup.c
-	$(CC) $(CFLAGS) -o $@ $< -lseccomp
-
-aiaudio: aiaudio.c
-	$(CC) $(CFLAGS) -o $@ $<
+all:
+	bash stage.sh
+	$(CC) $(CFLAGS) -o build/aisup src/aisup.c -lseccomp
+	$(CC) $(CFLAGS) -o build/aiaudio src/aiaudio.c
 
 clean:
-	rm -f aisup aiaudio
+	rm -rf build
 
 .PHONY: all clean
