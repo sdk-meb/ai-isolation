@@ -11,4 +11,7 @@ all:
 clean:
 	rm -rf build
 
-.PHONY: all clean
+test:
+	bash tests/conf-merge.sh
+
+.PHONY: all clean test

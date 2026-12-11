@@ -224,17 +224,30 @@ _split() {
   else _K=$1 _V=""; fi
 }
 
-# conf_load FILE NAME [TOOLFILE]  ->  fills the T_* variables for tool NAME from
-# its file (or TOOLFILE: add and update check a candidate before saving it), plus
-# the global lines of FILE for every key the tool does not set itself. No defaults
-# in the code: CONF_NEEDED keys must get a value from one or the other. `key` or
-# `key =` clears a key: in a tool it drops the global value; lines after it add
-# again. Every line is checked.
+# conf_load FILE NAME [TOOLFILE]  ->  fills the T_* variables for tool NAME.
+# The settings come from up to three files, read in this order (for a
+# single-value key the later file wins):
+#   1. FILE          tools.conf: the global lines
+#   2. the runner's  tools.d/<runner>.conf, only when CONF_RUNNER names the tool
+#                    that starts NAME with `runs =`; only its global-capable keys
+#   3. the tool's    tools.d/NAME.conf, or TOOLFILE (add and update check a
+#                    candidate before saving it)
+# In each file the lines are read in order:
+#   - a list key (rw, ro, args, env-set, ...) adds its values; the values of all
+#     files are kept and repeats are dropped (conf_uniq). `key` alone clears the
+#     values read so far.
+#   - a single-value key (type, project, net, mic, speaker, ...) takes the value
+#     of the last file that sets it. `key` alone unsets it. Two lines of it in
+#     ONE file are an error ("set twice").
+# exec, wrapped, exec-newest, run and runs are not global: they belong to the
+# tool itself, so a runner's file never passes them on. CONF_NEEDED keys must
+# end up with a value. Every line is checked.
 #   returns 0 = loaded, 1 = no such tool, 2 = error (conf_err says where)
 conf_load() {
-  local file=$1 want=$2 tfile=${3:-} raw line key val k loc n=0 cur where
-  local US=$'\x1f'
-  local -A glob=() mine=() cleared=()          # key -> "WHERE<US>VALUE" lines
+  local file=$1 want=$2 tfile=${3:-} runner=${CONF_RUNNER:-} raw line key val k loc n cur where lf
+  local li ly last US=$'\x1f'
+  local -A single=() singleloc=() cleared=() lists=() once=()   # lists: key -> "LOC<US>VALUE" lines
+  local -a layers=()
   local CONF_TOOLS=" $(conf_tools "$file" | tr '\n' ' ')"   # the tools `runs` may name
 
   # defaults. exec/wrapped may repeat (several programs of one tool), paired in
@@ -247,55 +260,76 @@ conf_load() {
   T_FILE=$tfile
   where=${tfile##*/}
 
-  # the global lines of tools.conf
-  cur=${file##*/}
-  conf_read "$file"
-  while IFS= read -r raw; do
-    n=$((n + 1)); strip "${raw%%#*}"; line=$REPLY
-    [[ -n $line ]] || continue
-    [[ $line != "["* ]] || { conf_err "$cur:$n: [sections] are not read any more: move the lines of [...] into $P_TOOLS_DIR/<name>.conf (no header)"; return 2; }
-    _split "$line"; key=$_K val=$_V
-    [[ $CONF_KEYS == *" $key "* ]] || { conf_err "$cur:$n: unknown key '$key' (see the top of $P_TOOLS_FILE)"; return 2; }
-    [[ $CONF_GLOBAL == *" $key "* ]] || { conf_err "$cur:$n: '$key' can't be global: it belongs in a tool's file"; return 2; }
-    if [[ -z $val ]]; then glob[$key]=""; else glob[$key]+="$cur:$n$US$val"$'\n'; fi
-  done <<<"$CONF_TEXT"
+  # the files, lowest priority first
+  layers=("$file")
+  if [[ -n $runner && $runner != "$want" ]]; then
+    lf=$(conf_tool_file "$file" "$runner")
+    [[ ! -f $lf ]] || layers+=("$lf")
+  fi
+  layers+=("$tfile")
+  last=$(( ${#layers[@]} - 1 ))
 
-  # the tool's own file
-  n=0 cur=$where
-  conf_read "$tfile"
-  while IFS= read -r raw; do
-    n=$((n + 1)); strip "${raw%%#*}"; line=$REPLY
-    [[ -n $line ]] || continue
-    [[ $line != "["* ]] || { conf_err "$cur:$n: no [sections] in a tool's file: it is [$want] by its name"; return 2; }
-    _split "$line"; key=$_K val=$_V
-    [[ $CONF_KEYS == *" $key "* ]] || { conf_err "$cur:$n: unknown key '$key' (see the top of $P_TOOLS_FILE)"; return 2; }
-    if [[ -z $val ]]; then mine[$key]="" cleared[$key]=$cur:$n; else mine[$key]+="$cur:$n$US$val"$'\n'; fi
-  done <<<"$CONF_TEXT"
+  for li in "${!layers[@]}"; do
+    ly=${layers[li]} cur=${layers[li]##*/} n=0
+    once=()                                       # single-value keys seen in this file
+    conf_read "$ly"
+    while IFS= read -r raw; do
+      n=$((n + 1)); strip "${raw%%#*}"; line=$REPLY
+      [[ -n $line ]] || continue
+      loc="$cur:$n"
+      if [[ $line == "["* ]]; then
+        if (( li == 0 )); then conf_err "$loc: [sections] are not read any more: move the lines of [...] into $P_TOOLS_DIR/<name>.conf (no header)"
+        else conf_err "$loc: no [sections] in a tool's file: it is [$want] by its name"; fi
+        return 2
+      fi
+      _split "$line"; key=$_K val=$_V
+      [[ $CONF_KEYS == *" $key "* ]] || { conf_err "$loc: unknown key '$key' (see the top of $P_TOOLS_FILE)"; return 2; }
+      if (( li == 0 )) && [[ $CONF_GLOBAL != *" $key "* ]]; then
+        conf_err "$loc: '$key' can't be global: it belongs in a tool's file"; return 2
+      fi
+      # a runner's file passes on only what other tools may inherit
+      if (( li > 0 && li < last )) && [[ $CONF_GLOBAL != *" $key "* ]]; then continue; fi
+      if [[ $CONF_ONCE == *" $key "* ]]; then
+        if [[ -z $val ]]; then unset 'single[$key]' 'singleloc[$key]'; cleared[$key]=$loc
+        else
+          [[ -z ${once[$key]+x} ]] || { conf_err "$loc [$want]: '$key' is set twice"; return 2; }
+          once[$key]=1; single[$key]=$val; singleloc[$key]=$loc; unset 'cleared[$key]'
+        fi
+      elif [[ -z $val ]]; then lists[$key]=""
+      else lists[$key]+="$loc$US$val"$'\n'
+      fi
+    done <<<"$CONF_TEXT"
+  done
 
-  # what the tool does not set comes from the global lines
-  for k in "${!glob[@]}"; do [[ -n ${mine[$k]+x} ]] || mine[$k]=${glob[$k]}; done
+  # every key the merged settings must have
   for k in $CONF_NEEDED; do
-    [[ -z ${mine[$k]:-} ]] || continue
+    [[ -z ${single[$k]+x} ]] || continue
     if [[ -n ${cleared[$k]:-} ]]; then conf_err "${cleared[$k]} [$want]: '$k' is cleared, but it needs a value"
     elif [[ $CONF_GLOBAL == *" $k "* ]]; then conf_err "$where [$want]: '$k' has no value: set it for the tool or as a global line in $P_TOOLS_FILE"
     else conf_err "$where [$want]: '$k' has no value"; fi
     return 2
   done
-  for k in "${!mine[@]}"; do
-    if [[ $CONF_ONCE == *" $k "* && ${mine[$k]} == *$'\n'?* ]]; then
-      conf_err "${mine[$k]%%"$US"*} [$want]: '$k' is set twice"; return 2
-    fi
+  # exec (installed, wrapped) or run (not installed): one of them
+  if [[ -n ${single[run]+x} ]]; then
+    for k in exec wrapped exec-newest; do
+      { [[ -z ${lists[$k]:-} ]] && [[ -z ${single[$k]+x} ]]; } \
+        || { conf_err "$where [$want]: '$k' and 'run' don't go together: run = a command that is not installed, exec = an installed program"; return 2; }
+    done
+  fi
+
+  # apply: single-value keys first, then the lists in order (repeats dropped below)
+  for k in $CONF_ONCE; do
+    [[ -n ${single[$k]+x} ]] || continue
+    conf_set "$k" "${single[$k]}" || { conf_err "${singleloc[$k]} [$want]: $k = ${single[$k]}: $REPLY"; return 2; }
+  done
+  for k in $CONF_KEYS; do
+    [[ $CONF_ONCE != *" $k "* ]] || continue
     while IFS=$US read -r loc val; do
       [[ -n $loc ]] || continue
       conf_set "$k" "$val" || { conf_err "$loc [$want]: $k = $val: $REPLY"; return 2; }
-    done <<<"${mine[$k]}"
+    done <<<"${lists[$k]:-}"
   done
-  # exec (installed, wrapped) or run (not installed): one of them
-  if (( ${#T_RUN[@]} )); then
-    for k in exec wrapped exec-newest; do
-      [[ -z ${mine[$k]:-} ]] || { conf_err "${mine[$k]%%"$US"*} [$want]: '$k' and 'run' don't go together: run = a command that is not installed, exec = an installed program"; return 2; }
-    done
-  elif [[ -z $T_EXEC ]]; then
+  if (( ! ${#T_RUN[@]} )) && [[ -z $T_EXEC ]]; then
     conf_err "$where [$want]: no 'exec' (an installed program) or 'run' (a command that is not installed)"; return 2
   fi
   if (( (${#T_EXECS[@]} > 1 || ${#T_WRAPS[@]} > 1) && ${#T_EXECS[@]} != ${#T_WRAPS[@]} )); then
@@ -341,7 +375,7 @@ runs_merge() {
   RUNS_GUI=0
   for b in "${T_RUNS[@]}"; do
     [[ $b != "$name" ]] || continue
-    got=$(conf_load "$file" "$b" && { printf 'type\t%s\n' "$T_TYPE"; _lists_kv; }) \
+    got=$(CONF_RUNNER=$name conf_load "$file" "$b" && { printf 'type\t%s\n' "$T_TYPE"; _lists_kv; }) \
       || die "[$name] runs = $b, but [$b] has config errors (above)"
     while IFS=$'\t' read -r k v; do
       if [[ $k == type ]]; then [[ $v != gui ]] || RUNS_GUI=1
