@@ -1,0 +1,425 @@
+AI SANDBOX: GUIDE FOR AI AGENTS
+===============================
+
+This file explains the ai-isolation sandbox to an AI agent: what it is, how it
+works, how to configure it, and how to use it. Read it before changing sandbox
+config, wrapping a tool, or reasoning about what a sandboxed tool can see.
+
+Source of truth: README.md, config/*.conf, bin/ai-sandbox.sh,
+bin/ai-sandbox-admin.sh, bin/undo.sh, lib/*.sh, share/check.sh.
+If this guide and the code disagree, the code wins. Tell the user about the
+mismatch.
+
+
+1. WHAT IT IS
+-------------
+
+A Debian 12 + Wayland tool that runs AI coding CLIs and desktop apps inside a
+bubblewrap (bwrap) sandbox. It was tested in Debian 12 VMs with real CLIs and a
+real Wayland desktop app. Login flows and the app's own agent sandbox were not
+tested.
+
+Mechanism: each tool's original binary is MOVED ASIDE (.ai-real-<tool>) and
+replaced by a small WRAPPER script. Every caller (shell, app menu, IDE, script)
+runs the wrapper, which calls the launcher (ai-sandbox <tool>). So the sandbox
+applies no matter how the tool is started.
+
+Escape hatch by design: running .ai-real-<tool> directly is NOT sandboxed.
+
+
+2. WHAT A SANDBOXED TOOL SEES
+-----------------------------
+
+Home directory
+  Empty (--tmpfs $HOME). Only the paths the config lists exist inside.
+  Exception, read-only and always present: ~/.gitconfig and ~/.config/git.
+
+Project folder
+  The one writable place (project = cwd, or a fixed directory).
+
+Operating system
+  Read-only: /usr and /etc. /bin, /sbin, /lib, /lib64 are links into /usr.
+  DNS: /run/systemd/resolve and /run/NetworkManager are exposed read-only when
+  they exist.
+
+Always fresh or private
+  /proc, a private /dev, /tmp (tmpfs), /dev/shm (tmpfs).
+
+GUI tools only (type = gui)
+  Wayland socket and XDG_RUNTIME_DIR, GPU (/dev/dri), /sys read-only.
+
+Secrets
+  Never visible: entries in secrets.list (ssh, gpg, password stores, keyrings,
+  aws, azure, gcloud, kube, browser profiles, snap and flatpak data, ...).
+  Refused even if a tool config asks for them. Symlinks are resolved first.
+
+Shell history and sandbox config
+  Never visible.
+
+Namespaces and privileges
+  --unshare-all, then --share-net unless net = none (or host, see Network).
+  --cap-drop ALL, no_new_privs (sudo and setuid stop working).
+  --new-session (blocks TIOCSTI: a program typing into your real terminal).
+  --die-with-parent (launcher exits, sandbox dies), except Electron node mode.
+
+Environment
+  Cleared (--clearenv). Only these are set:
+    HOME, USER, LOGNAME, PATH, SHELL, AI_SANDBOX (the tool's name; informational,
+    never trusted).
+  Passed through when set in your environment (pass-env):
+    TERM COLORTERM LANG LANGUAGE LC_ALL EDITOR VISUAL
+  GUI tools also get: WAYLAND_DISPLAY, XDG_RUNTIME_DIR, XDG_SESSION_TYPE,
+  DBUS_SESSION_BUS_ADDRESS (filtered bus, sync only), PULSE_SERVER (audio guard
+  socket), ELECTRON_RUN_AS_NODE (Electron node mode).
+  Plus env-set / env-pass entries from the config.
+  When show-config = yes: AI_SANDBOX_CONFIG.
+
+Network (net)
+  private (default when set in config): internet yes, host localhost and LAN
+                                        no, via pasta (package passt).
+  host:                                 shares the host network.
+  none:                                 no network.
+  If no config file sets net at all, the launcher uses host and prints a
+  warning. The shipped tools.conf sets private.
+
+Microphone and speaker (mic, speaker)
+  no / ask / yes. Unset means no. The shipped tools.conf sets ask.
+  ask: a dialog appears; no answer in 60 s = deny; the denial lasts 30 s.
+  Audio goes through the aiaudio helper (see section 4, Requirements).
+
+Desktop settings (share, sync)
+  share = read-only copy of settings (theme, fonts, icons, dconf).
+  sync  = the same, live-updated over a filtered D-Bus proxy (xdg-dbus-proxy).
+  Nothing is shared unless listed. See section 6.4.
+
+Exec control (aisup)
+  Optional, aisup = yes: a seccomp-based supervisor (aisup) checks every
+  execve against policy.conf (allow / deny / ask).
+
+Known limits (state these honestly)
+  - Network is not filtered. net = private blocks localhost and LAN, not the
+    internet. A tool can still upload its project anywhere. This is the biggest
+    open gap. A domain-allowlist proxy is NOT implemented.
+  - Exec rules are a guard rail, not a wall. python3 -c "..." is one exec of
+    python3. The hard boundary is the bwrap mounts.
+  - Bypass by design: .ai-real-<tool> runs unsandboxed.
+  - Not covered: Flatpak, Snap, and launchers whose Exec= starts with "env ...".
+  - A tool that keeps its token outside the known secrets.list paths is not
+    protected.
+  - Detecting "am I inside a sandbox?" by the AI_SANDBOX variable is not
+    reliable. The launcher itself checks for the /run/.ai-sandbox directory and
+    for bwrap as PID 1.
+
+
+3. LAYOUT
+---------
+
+bin/      ai-sandbox.sh          launcher: builds the bwrap command and runs the tool
+          ai-sandbox-admin.sh    management CLI (add, list, update, remove, check,
+                                 uninstall)
+          undo.sh                reverses logged changes (ai-sandbox-undo)
+lib/      lib.sh (loader), core.sh, paths.sh, conf.sh, secrets.sh, actlog.sh
+share/    check.sh (wall tests), shell-hook.sh (PATH hook), completion.zsh
+config/   paths.conf, tools.conf, policy.conf, secrets.list   (shipped defaults)
+src/      aisup.c (seccomp exec supervisor), aiaudio.c (mic/speaker guard)
+tests/    conf-merge.sh (20 tests of the config merge; run: make test)
+docs/     diagram.html (command map)
+stage.sh  copies lib/bin/share/config into the flat build/ folder (the installed
+          layout). It does not compile anything.
+Makefile  stage, then compile aisup and aiaudio into build/. Target: all, clean,
+          test.
+install.sh / uninstall.sh   run stage.sh first, then the admin program
+README.md, README.ar.md     human docs (English and Arabic)
+LICENSE
+
+Names and folders are not hard-coded. They come from paths.conf. A missing or
+malformed line makes every program FAIL CLOSED (refuse to start).
+
+
+4. INSTALL
+----------
+
+Requirements:
+
+  apt install bubblewrap                                 # required
+  apt install passt                                      # net = private
+  apt install xdg-dbus-proxy                             # sync = (live settings)
+  apt install libseccomp-dev gcc zenity libnotify-bin    # optional, see below
+
+What the optional packages do:
+  libseccomp-dev + gcc  build aisup. Without it, every tool with aisup = yes
+                        refuses to start.
+  gcc                   builds aiaudio. Without it, no tool gets a microphone or
+                        speaker.
+  zenity, libnotify-bin the ask dialogs (mic, exec prompts) and notifications.
+
+Root install (preferred; programs become root-owned):
+
+  su -
+  cd /home/<user>/Workspace/ai-isolation
+  bash install.sh
+  exit
+  ai-sandbox-admin list          # as each user: creates ~/.config/ai-sandbox, wraps tools
+
+User install (no root): bash install.sh. Goes to ~/.local/bin and
+~/.local/lib/ai-sandbox, and adds a hook to ~/.zshrc and ~/.bashrc. A root
+install takes precedence.
+
+Verify:
+
+  ai-sandbox-admin check         # runs share/check.sh: tests that the walls hold
+
+Run it from a throwaway project folder. Open a new terminal first so the PATH
+hook applies.
+
+Tests of the config merge (no install needed, uses a temporary HOME):
+
+  make test                      # or: bash tests/conf-merge.sh
+
+Status on this machine (snapshot, 2026-12-12; re-check, it changes):
+  bwrap is at /usr/bin/bwrap. pasta, xdg-dbus-proxy, zenity are present too.
+  Inside a sandboxed session the directory /run/.ai-sandbox exists (with a
+  read-only config file) and the home folder is empty except the allowed paths,
+  so ~/.config/ai-sandbox cannot be seen from there. Check the host's install
+  (ai-sandbox-admin list) from a normal terminal, not from inside a sandbox.
+  The build/ folder has no aisup or aiaudio binary yet, so run make or the
+  install if those tools are needed.
+
+
+5. COMMANDS
+-----------
+
+  ai-sandbox-admin add [name]          find a program, choose what it may see,
+                                       write its config, wrap it
+  ai-sandbox-admin list                status of each tool and what it may see
+  ai-sandbox-admin update [tool]       edit a tool from a menu.
+                                       "update secrets" edits the secrets rules
+  ai-sandbox-admin remove <tool>       restore the real program; data kept.
+                                       "remove --all" does every tool
+  ai-sandbox-admin check               test the walls
+  ai-sandbox-admin uninstall [--purge] remove programs and hooks; --purge also
+                                       undoes logged changes
+  ai-sandbox-undo [last | RUN]         reverse logged changes
+                                       flags: -n dry run, -f force, -y no prompts
+  ai-sandbox [run] [--via ORIG] <tool> [args]
+                                       start a configured tool sandboxed, by hand.
+                                       "run" is optional. --via is used by wrappers.
+
+Typical flow for a new AI CLI:
+
+  ai-sandbox-admin add <ai-tool>          # or the tool's name; answer the prompts
+  ai-sandbox-admin list                # confirm what it can see
+  cd ~/some-project && <ai-tool>          # the wrapper starts it sandboxed
+
+
+6. CONFIGURATION
+----------------
+
+All config lives in ~/.config/ai-sandbox/ (mode 600, owned by you, invisible
+inside the sandbox):
+
+  tools.conf          global defaults for every tool
+  tools.d/<tool>.conf one tool; plain "key = value", no [header]
+  policy.conf         exec rules for aisup
+  secrets.conf        your extra deny / allow paths (on top of the built-in list)
+
+Also: /etc/ai-sandbox/secrets.conf (admin, root install). secrets.list ships
+with the install: root-owned on a root install, NOT protected on a user install.
+
+6.1 Merge order
+
+  tools.conf (global) -> runner's file (if started via runs =) -> the tool's file.
+  - List keys (rw, ro, args, exec-allow, ...) add up. Repeats are dropped.
+  - Single-value keys (net, mic, type, ...) take the value of the last file that
+    sets them.
+  - A bare "key" or "key =" line CLEARS what was read before it.
+  - Two lines of one single-value key in ONE file is an error.
+
+6.2 Keys
+
+  wrapped      original program path, which becomes the wrapper
+  exec         where the real binary is moved (e.g. ~/.local/bin/.ai-real-<tool>).
+               Repeat in pairs for several programs; the first is the main one
+  exec-newest  glob: run the newest executable matching it (for versions/ folders)
+  run          command. Not installed (source checkout, npx). Only
+               "ai-sandbox NAME" starts it
+  type         cli | gui. gui also gets Wayland, GPU (/dev/dri), the shared
+               runtime dir. Required
+  project      cwd | DIR. The one writable folder. cwd = where it is started.
+               Refused: /, /home, /usr, /etc, /tmp, ~. Required
+  aisup        yes | no. Ask before unknown programs run. Required (here or global)
+  rw           folder it may read and write. Repeatable
+  rw-file      one file, read-write
+  ro           folder, read-only
+  share        ITEM ... read-only desktop settings (section 6.4). "share =" alone = none
+  sync         like share, plus live updates (gui tools)
+  args         extra args always passed to the tool
+  env-set      K=V: set a variable. Use only for non-secret values
+  env-pass     NAME: copy a variable from your environment if it is set
+                    (the way to pass API keys)
+  exec-allow   glob: extra exec allow rule for this tool
+  mic          no | ask | yes (unset = no)
+  speaker      no | ask | yes (unset = no)
+  net          private | host | none (unset = host with a warning; shipped = private)
+  host-ports   localhost ports the tool may reach (only with private)
+  open-ports   ports you open for it to receive connections (only with private)
+  runs         TOOL ...: tools this one may start. They run in this sandbox with
+               merged files and env
+  policy       its own policy file instead of the shared policy.conf
+  secrets      its own secrets rules file
+  show-config  yes | no. Tool may read its effective config at $AI_SANDBOX_CONFIG
+               (read-only, generated)
+
+File names are plain names inside the config folder. ~ is the home of whoever
+runs it.
+
+6.3 Example: a wrapped CLI
+
+  ~/.config/ai-sandbox/tools.d/ai-tool.conf:
+
+    wrapped  = ~/.local/bin/ai-tool            # original path, now the wrapper
+    exec     = ~/.local/bin/.ai-real-ai-tool   # where the real binary was moved
+    type     = cli
+    project  = cwd
+    rw       = ~/.ai-tool                      # its data folder
+    rw-file  = ~/.ai-tool.json                 # its config file
+    env-pass = AI_API_KEY                      # copied from your environment
+    net      = private
+    mic      = no
+    speaker  = no
+
+6.4 Desktop settings: share and sync
+
+Items come from paths.conf (shareable = theme dconf fonts icons notify):
+
+  theme    GTK settings files, GTK_THEME, dark/light via the desktop portal
+  dconf    all gsettings, read-only
+  fonts    fontconfig and user font folders
+  icons    icon themes and cursor env vars
+  notify   desktop notifications (sync only)
+
+Global default in tools.conf: share = dconf fonts icons, sync = theme.
+
+6.5 Exec policy (policy.conf)
+
+Used when aisup = yes (or AISUP=1). Format:
+
+  <allow|deny|ask> <glob>
+  default <allow|deny|ask>
+
+- Each exec becomes one string: "/absolute/path arg1 arg2 ..." (paths as seen
+  inside the sandbox).
+- Rules are checked top to bottom. FIRST MATCH WINS. * also matches /.
+- allow runs silently. deny fails with EPERM. ask shows a desktop dialog.
+- Every decision is logged to ~/.local/state/aisup.log.
+- The launcher adds allow rules for the tool's own binary and for bwrap, ahead
+  of the file.
+- Shipped defaults: deny sudo, su, pkexec. Ask for curl, wget, ssh, scp, sftp,
+  rsync, nc, ncat, rm with -r, git push, npm publish, inline python3 -c and
+  perl -e, /proc/self/exe (Electron helpers), and system binaries under /usr,
+  /bin, /sbin. Default: ask.
+
+6.6 Secrets (secrets.list)
+
+Format: "deny PATH" per line. A path is refused if it is, contains, or sits
+inside an entry. Fails closed: a missing, empty, wrongly owned,
+group/world-writable, or malformed file stops EVERY tool.
+
+Add your own entries in secrets.conf (not in secrets.list, which is replaced on
+reinstall). "allow" lines are accepted only in a user install. An allow line
+un-hides a built-in secret: do not add one for a secret path.
+
+This is a list of KNOWN token locations only. A tool that stores its token
+elsewhere is NOT covered.
+
+6.7 Paths and names (paths.conf)
+
+Every program name, folder and built-in list is here. Change it BEFORE
+installing: wrappers, the shell hook and the action log store the old names.
+
+
+7. LIFECYCLE AND LOGS
+---------------------
+
+- add writes tools.d/<tool>.conf, moves the binary to exec, and puts a wrapper
+  at wrapped.
+- remove restores the real binary. The tool's data folders are never deleted.
+- Every change is logged to ~/.local/state/ai-sandbox/actions.log (root:
+  /var/lib/ai-sandbox/). Backups are in backups/. Created directories are
+  tracked in created-dirs.
+- ai-sandbox-undo last reverses the last run; ai-sandbox-undo RUN a specific
+  one. Works after uninstall too (undo keeps a copy in the state folder).
+- Errors and refused starts go to ~/.local/state/ai-sandbox/errors.log. A dialog
+  is shown when there is no terminal.
+- Starting a tool that is already inside a sandbox does NOT nest another bwrap.
+  The inner call runs the real program in the current sandbox, with at most the
+  caller's permissions.
+- The shell hook runs "ai-sandbox-admin verify" at every shell start.
+
+
+8. HOW AN AI SHOULD WORK WITH THIS
+----------------------------------
+
+1. Check state first. Run ai-sandbox-admin list and read tools.d/. Do not assume
+   a tool is wrapped.
+2. Change config, not code. Per-tool needs go in tools.d/<tool>.conf. Global
+   defaults go in tools.conf. Do not edit bin/ or lib/ for a single tool.
+3. Keep least privilege. Start from project = cwd, net = private, mic = no,
+   speaker = no, and the smallest rw / ro set. Add rw paths only when the tool
+   needs them.
+4. Never put secrets in config. Use env-pass (copied from the environment at
+   start), not env-set with a literal value. Never add a secret path to
+   secrets.conf as allow.
+5. Never widen the walls to make a tool work without telling the user. Each rw,
+   net = host, mic = yes, runs, or policy relaxation is a decision for the user.
+6. Validate after every change: ai-sandbox-admin list, then ai-sandbox-admin
+   check. Report the result verbatim. If check fails, do not call the setup safe.
+7. Keep the config files private. ~/.config/ai-sandbox/ must stay mode 600 and
+   owned by the user, or the launcher refuses to start.
+8. Remember the network gap. Any sandboxed tool can still upload the project over
+   the internet. Say so when the user asks whether the sandbox protects code from
+   exfiltration.
+9. Do not commit or push config or secrets. .gitignore in this repo ignores
+   build/, tmp/, .aws/, .codex/, .agents/ and .marscode/, but NOT
+   ~/.config/ai-sandbox/, which is outside the repo. Check git status before any
+   commit.
+
+Quick troubleshooting
+
+  Launcher refuses to start, error in errors.log
+      Config error (duplicate single-value key, bad project, bad paths.conf line)
+      or secrets file wrong. Fix the named line.
+  Tool cannot find its files
+      Path not in rw / ro, or the folder is in the home but not listed. Add the
+      narrowest entry.
+  Tool has no network or cannot reach localhost
+      Expected with net = private. Use host-ports for a needed local port, or
+      net = host only with user approval.
+  Prompts for every command
+      aisup = yes and policy.conf ask rules. Add a narrow exec-allow or policy
+      allow line.
+  Tool refuses to start with "aisup ... not installed"
+      Install libseccomp-dev and gcc, then run bash install.sh again.
+  No microphone or sound
+      aiaudio not built (install gcc, then install again), or mic = ask and no
+      answer within 60 s. Check the dialog and ~/.local/state/aiaudio.log.
+  GUI app has wrong theme or no notifications
+      Check share / sync items and that xdg-dbus-proxy is installed.
+  Need the real binary
+      .ai-real-<tool> (or the exec path). Unsandboxed. Use only on purpose.
+  Want the original back
+      ai-sandbox-admin remove <tool>.
+
+
+9. MINIMAL REFERENCE
+--------------------
+
+  # install (user, no root)
+  bash /home/<user>/Workspace/ai-isolation/install.sh
+  # open a new terminal, then
+  ai-sandbox-admin check          # test the walls
+  ai-sandbox-admin add            # wrap a tool
+  ai-sandbox-admin list           # what each tool may see
+  ai-sandbox-admin update <tool>  # change a tool
+  ai-sandbox-admin remove <tool>  # unwrap a tool
+  ai-sandbox-undo -n last         # preview undo of the last change
